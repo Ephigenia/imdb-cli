@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -61,8 +62,7 @@ func Create(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if _, err = db.ExecContext(ctx, `PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32768;`+schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("create database: %w", err)
+		return nil, errors.Join(fmt.Errorf("create database: %w", err), db.Close())
 	}
 	return db, nil
 }
@@ -74,12 +74,10 @@ func Open(ctx context.Context, cache string) (*sql.DB, error) {
 	}
 	var version int
 	if err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("open local snapshot (run imdb update first): %w", err)
+		return nil, errors.Join(fmt.Errorf("open local snapshot (run imdb update first): %w", err), db.Close())
 	}
 	if version != 1 {
-		db.Close()
-		return nil, fmt.Errorf("unsupported snapshot schema %d; run imdb update", version)
+		return nil, errors.Join(fmt.Errorf("unsupported snapshot schema %d; run imdb update", version), db.Close())
 	}
 	return db, nil
 }

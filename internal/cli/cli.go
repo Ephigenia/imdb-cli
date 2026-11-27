@@ -22,6 +22,7 @@ import (
 const help = `Usage: imdb [--cache-dir DIR] COMMAND [OPTIONS]
 
 Commands:
+  version             Show the build version
   update              Download basics and atomically replace the local snapshot
                       --aliases --ratings: include optional datasets
                       --force: ignore cached HTTP validators
@@ -40,6 +41,8 @@ update replaces the entire snapshot: repeat --aliases/--ratings to retain them.
 IMDb data is for personal, non-commercial use; see README for terms.
 `
 
+var version = "dev"
+
 func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -49,7 +52,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	global := flag.NewFlagSet("imdb", flag.ContinueOnError)
 	global.SetOutput(stderr)
 	global.StringVar(&cache, "cache-dir", cache, "local dataset cache")
-	global.Usage = func() { fmt.Fprint(stderr, help) }
+	global.Usage = func() { _, _ = fmt.Fprint(stderr, help) }
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -58,17 +61,17 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	args = global.Args()
 	if len(args) == 0 || args[0] == "help" {
-		fmt.Fprint(out, help)
-		return nil
+		_, err := fmt.Fprint(out, help)
+		return err
 	}
 	command := args[0]
-	if command != "search" && command != "get" && command != "update" && command != "status" {
+	if command != "search" && command != "get" && command != "update" && command != "status" && command != "version" {
 		return fmt.Errorf("unknown command %q; run imdb help", command)
 	}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprint(stderr, help)
+		_, _ = fmt.Fprint(stderr, help)
 		fmt.Fprintf(stderr, "\n%s options:\n", command)
 		fs.PrintDefaults()
 	}
@@ -120,6 +123,15 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 			return err
 		}
 		return writeStatus(out, status, *jsonOutput)
+	}
+	if command == "version" {
+		if *jsonOutput {
+			return writeJSON(out, struct {
+				Version string `json:"version"`
+			}{Version: version})
+		}
+		_, err := fmt.Fprintf(out, "imdb %s\n", version)
+		return err
 	}
 	db, err := store.Open(ctx, cache)
 	if err != nil {

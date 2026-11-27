@@ -1,0 +1,38 @@
+version: 2
+
+project_name: imdb
+
+builds:
+  - id: imdb
+    main: ./cmd/imdb
+    binary: imdb
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/Ephigenia/imdb-cli/internal/cli.version={{.Version}}
+
+archives:
+  - id: imdb
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  draft: true
+  prerelease: auto

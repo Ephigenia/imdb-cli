@@ -43,7 +43,7 @@ type Title struct {
 const projection = `t.tconst,t.primary_title,t.original_title,t.title_type,t.is_adult,
 	t.start_year,t.end_year,t.runtime_minutes,t.genres,r.average_rating,r.num_votes,`
 
-func Search(ctx context.Context, db *sql.DB, o Options) ([]Title, error) {
+func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr error) {
 	q := strings.ToLower(strings.TrimSpace(o.Query))
 	if q == "" {
 		return nil, errors.New("search query must not be empty")
@@ -132,8 +132,8 @@ func Search(ctx context.Context, db *sql.DB, o Options) ([]Title, error) {
 	if err != nil {
 		return nil, fmt.Errorf("search snapshot: %w", err)
 	}
-	defer rows.Close()
-	results := make([]Title, 0)
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
+	results = make([]Title, 0)
 	for rows.Next() {
 		title, err := scan(rows)
 		if err != nil {

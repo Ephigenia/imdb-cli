@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -52,12 +53,12 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 	if err != nil {
 		return stats, err
 	}
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	zr, err := gzip.NewReader(f)
 	if err != nil {
 		return stats, err
 	}
-	defer zr.Close()
+	defer func() { err = errors.Join(err, zr.Close()) }()
 	scanner := bufio.NewScanner(zr)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	if !scanner.Scan() {
@@ -83,10 +84,10 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 	var stmt *sql.Stmt
 	defer func() {
 		if stmt != nil {
-			stmt.Close()
+			err = errors.Join(err, stmt.Close())
 		}
 		if tx != nil {
-			tx.Rollback()
+			err = errors.Join(err, tx.Rollback())
 		}
 	}()
 	startBatch := func() error {
@@ -148,7 +149,9 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 			}
 			tx = nil
 			if stats.Rows%100000 == 0 {
-				fmt.Fprintf(progress, "%s: %d rows imported\n", name, stats.Rows)
+				if _, err := fmt.Fprintf(progress, "%s: %d rows imported\n", name, stats.Rows); err != nil {
+					return stats, fmt.Errorf("report import progress: %w", err)
+				}
 			}
 			if err := startBatch(); err != nil {
 				return stats, err

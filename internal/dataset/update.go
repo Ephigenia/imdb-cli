@@ -48,8 +48,7 @@ func NewUpdater(cache string, progress io.Writer) Updater {
 	}
 }
 
-func (u Updater) Update(ctx context.Context, options UpdateOptions) (store.Status, error) {
-	var status store.Status
+func (u Updater) Update(ctx context.Context, options UpdateOptions) (status store.Status, retErr error) {
 	if err := os.MkdirAll(u.Cache, 0700); err != nil {
 		return status, err
 	}
@@ -58,24 +57,38 @@ func (u Updater) Update(ctx context.Context, options UpdateOptions) (store.Statu
 	if err != nil {
 		return status, fmt.Errorf("acquire update lock (if no update is running, remove %s): %w", lockPath, err)
 	}
-	lock.Close()
-	defer os.Remove(lockPath)
+	defer func() {
+		if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			retErr = errors.Join(retErr, fmt.Errorf("remove update lock: %w", err))
+		}
+	}()
+	if err := lock.Close(); err != nil {
+		return status, fmt.Errorf("close update lock: %w", err)
+	}
 	staging, err := os.CreateTemp(u.Cache, ".snapshot-*.sqlite")
 	if err != nil {
 		return status, err
 	}
 	path := staging.Name()
 	if err := staging.Close(); err != nil {
-		os.Remove(path)
-		return status, err
+		return status, errors.Join(err, os.Remove(path))
 	}
-	defer os.Remove(path)
-	defer os.Remove(path + "-journal")
+	defer func() {
+		for _, path := range []string{path, path + "-journal"} {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove staging file %s: %w", path, err))
+			}
+		}
+	}()
 	db, err := store.Create(ctx, path)
 	if err != nil {
 		return status, err
 	}
-	defer db.Close()
+	defer func() {
+		if db != nil {
+			retErr = errors.Join(retErr, db.Close())
+		}
+	}()
 	names := []string{"title.basics"}
 	if options.Aliases {
 		names = append(names, "title.akas")
@@ -88,22 +101,29 @@ func (u Updater) Update(ctx context.Context, options UpdateOptions) (store.Statu
 		if err != nil {
 			return status, err
 		}
-		fmt.Fprintf(u.Progress, "Importing %s...\n", name)
+		if _, err := fmt.Fprintf(u.Progress, "Importing %s...\n", name); err != nil {
+			return status, fmt.Errorf("report import progress: %w", err)
+		}
 		stats, err := Import(ctx, db, archive, name, u.Progress)
 		if err != nil {
 			return status, fmt.Errorf("import %s: %w", name, err)
 		}
 		status.Datasets = append(status.Datasets, stats)
-		fmt.Fprintf(u.Progress, "%s: imported %d, skipped %d invalid/unmatched rows\n", name, stats.Rows, stats.Skipped)
+		if _, err := fmt.Fprintf(u.Progress, "%s: imported %d, skipped %d invalid/unmatched rows\n", name, stats.Rows, stats.Skipped); err != nil {
+			return status, fmt.Errorf("report import progress: %w", err)
+		}
 	}
 	status.ImportedAt = time.Now().UTC().Format(time.RFC3339)
-	fmt.Fprintln(u.Progress, "Building search indexes...")
+	if _, err := fmt.Fprintln(u.Progress, "Building search indexes..."); err != nil {
+		return status, fmt.Errorf("report index progress: %w", err)
+	}
 	if err := store.Finish(ctx, db, status); err != nil {
 		return status, err
 	}
 	if err := db.Close(); err != nil {
 		return status, err
 	}
+	db = nil
 	f, err := os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
 		return status, err
@@ -153,14 +173,18 @@ func (u Updater) download(ctx context.Context, name string, force bool) (string,
 	if v.LastModified != "" {
 		req.Header.Set("If-Modified-Since", v.LastModified)
 	}
-	fmt.Fprintf(u.Progress, "Downloading/checking %s...\n", name)
+	if _, err := fmt.Fprintf(u.Progress, "Downloading/checking %s...\n", name); err != nil {
+		return "", fmt.Errorf("report download progress: %w", err)
+	}
 	resp, err := u.Client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", name, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotModified && (v.ETag != "" || v.LastModified != "") {
-		fmt.Fprintf(u.Progress, "%s unchanged; using cached archive\n", name)
+		if _, err := fmt.Fprintf(u.Progress, "%s unchanged; using cached archive\n", name); err != nil {
+			return "", fmt.Errorf("report download progress: %w", err)
+		}
 		return path, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -170,7 +194,7 @@ func (u Updater) download(ctx context.Context, name string, force bool) (string,
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(temp.Name())
+	defer func() { _ = os.Remove(temp.Name()) }()
 	n, copyErr := io.Copy(temp, resp.Body)
 	closeErr := temp.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
@@ -190,7 +214,7 @@ func (u Updater) download(ctx context.Context, name string, force bool) (string,
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(meta.Name())
+	defer func() { _ = os.Remove(meta.Name()) }()
 	_, writeErr := meta.Write(data)
 	closeErr = meta.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {

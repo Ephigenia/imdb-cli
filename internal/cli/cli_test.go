@@ -59,7 +59,7 @@ const ratings = `numVotes	tconst	averageRating
 20	tt9999999	5.0
 `
 
-func compressed(t *testing.T, data string) []byte {
+func compressed(t testing.TB, data string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
@@ -320,7 +320,9 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 		case "short-http":
 			w.Header().Set("Content-Length", fmt.Sprint(len(data)+100))
 		}
-		w.Write(data)
+		if _, err := w.Write(data); err != nil {
+			t.Errorf("write HTTP response: %v", err)
+		}
 	}))
 	defer server.Close()
 	cache := t.TempDir()
@@ -372,7 +374,7 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer oldReader.Close()
+	defer func() { _ = oldReader.Close() }()
 	_, updateErr := u.Update(ctx, dataset.UpdateOptions{Force: true})
 	if runtime.GOOS == "windows" {
 		if updateErr == nil || !strings.Contains(updateErr.Error(), "activate snapshot") {
@@ -430,5 +432,68 @@ func TestUpdateLockAndCancellation(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cache, store.Filename)); !os.IsNotExist(err) {
 		t.Fatalf("cancelled update activated database: %v", err)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	oldVersion := version
+	version = "1.2.3"
+	t.Cleanup(func() { version = oldVersion })
+
+	cache := t.TempDir()
+	out, _, err := run(t, cache, "version")
+	if err != nil || out != "imdb 1.2.3\n" {
+		t.Fatalf("version output = %q, err = %v", out, err)
+	}
+	out, _, err = run(t, cache, "version", "--json")
+	var got struct {
+		Version string `json:"version"`
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(out), &got)
+	}
+	if err != nil || got.Version != "1.2.3" {
+		t.Fatalf("JSON version output = %q, err = %v", out, err)
+	}
+}
+
+func BenchmarkSearch(b *testing.B) {
+	cache := b.TempDir()
+	path := filepath.Join(cache, store.Filename)
+	ctx := context.Background()
+	db, err := store.Create(ctx, path)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	var data strings.Builder
+	data.WriteString("tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres\n")
+	for i := 1; i <= 30000; i++ {
+		fmt.Fprintf(&data, "tt%07d\tmovie\tSynthetic Matrix Title %d\tOriginal Synthetic Matrix %d\t0\t2000\t\\N\t90\tDrama\n", i, i, i)
+	}
+	archive := filepath.Join(cache, "basics.tsv.gz")
+	if err := os.WriteFile(archive, compressed(b, data.String()), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := dataset.Import(ctx, db, archive, "title.basics", io.Discard); err != nil {
+		b.Fatal(err)
+	}
+	if err := store.Finish(ctx, db, store.Status{}); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
+	}
+	db, err = store.Open(ctx, cache)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := search.Search(ctx, db, search.Options{Query: "matrix", Limit: 20}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

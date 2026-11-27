@@ -23,6 +23,7 @@ put `imdb` (or `imdb.exe`) on your PATH. Verify downloads against the release's
 ## Commands
 
 ```sh
+imdb version
 imdb update --aliases --ratings
 imdb search "the matrix" --type movie --year 1999 --limit 10
 imdb search "amélie" --region FR --include-aliases
@@ -120,42 +121,55 @@ make help
 make build
 make test
 make lint
+make workflow-lint
+make vuln
 make check
+make benchmark
 make coverage
 make run ARGS='search "spirited away" --json'
 ```
 
 The Makefile requires Make and a POSIX shell; on Windows, use a compatible
 environment or run the underlying Go commands (`go test ./...`, `go vet ./...`,
-`go build ./cmd/imdb`) directly. `lint` checks gofmt formatting and runs go vet;
-`check` also runs race-enabled tests and builds without CGO. `make fmt` formats
-sources, `make tidy` updates module files, and `make clean` removes generated
-binaries, coverage output, and release packages.
+`go build ./cmd/imdb`) directly. `lint` checks gofmt formatting, go vet, and
+golangci-lint (staticcheck, errcheck, gosec, and errorlint). `workflow-lint`
+requires actionlint; `vuln` runs govulncheck. `check` also runs race-enabled tests
+and builds without CGO. `benchmark` reports indexed-search timings on a generated
+30,000-title dataset; timings are informational, not pass/fail thresholds.
+`make fmt` formats sources, `make tidy` updates module files, and `make clean`
+removes generated binaries, coverage output, and release packages.
+
+The `version` command reports the build version (or JSON with `--json`). Local
+builds default to `dev`; `make build VERSION=1.2.3` embeds the supplied value.
 
 Tests use small generated gzip fixtures and a local HTTP server; they do not
 download IMDb's production datasets.
 
 ### CI and releases
 
-GitHub Actions checks formatting, vet, and module tidiness, runs tests on Linux,
-macOS, and Windows, and builds without CGO. Linux tests exercise both Go 1.24
-(the minimum) and the latest stable Go release, including the race detector.
-Native CI covers runner architectures; the remaining release architectures are
-cross-compiled, not executed.
+GitHub Actions runs golangci-lint, actionlint, zizmor, govulncheck, and checks
+module tidiness. Tests run on Linux, macOS, and Windows; Linux tests exercise
+both Go 1.24 (the minimum) and the latest stable Go release, including the race
+detector. CI also cross-builds all six supported OS/architecture combinations.
+A weekly scheduled (and manually runnable) integration check imports the current
+IMDb basics dataset and verifies known lookups. It downloads IMDb's public
+dataset, can take several minutes, and is separate from pull-request checks.
 
-Pushing a version tag such as `v0.1.0` runs CI first, then builds all six
-OS/architecture combinations with the latest stable Go toolchain. Each archive
-contains the binary and this README, including the dataset usage terms.
-The release workflow uploads archives and SHA-256 checksums to a draft GitHub
-release before publishing it. Tags containing a hyphen, such as `v0.1.0-rc.1`,
-are marked as prereleases. Publishing uses the repository's `GITHUB_TOKEN`;
-no separate release token is needed.
+Pushing a version tag such as `v0.1.0` runs CI first, then GoReleaser builds all
+six OS/architecture combinations with the latest stable Go toolchain. Each
+archive contains the binary and this README, including the dataset usage terms.
+GoReleaser creates SHA-256 checksums and a draft GitHub release; GitHub Actions
+attests the release assets' build provenance before publishing. Tags containing
+a hyphen, such as `v0.1.0-rc.1`, are marked as prereleases. Publishing uses the
+repository's `GITHUB_TOKEN`; no separate release token is needed.
 
-To build a single release archive locally (requires `tar`, or `zip` for Windows):
+To build a single release archive locally with Make (requires `tar`, or `zip`
+for Windows):
 
 ```sh
 make dist VERSION=v0.1.0 GOOS=linux GOARCH=amd64
 ```
 
 Archives are written under `dist/`. Dependabot checks Go modules and pinned
-GitHub Actions weekly, grouping updates by ecosystem.
+GitHub Actions weekly, grouping updates by ecosystem. GoReleaser release
+configuration is in `.goreleaser.yaml`.
