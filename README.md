@@ -36,7 +36,7 @@ imdb --cache-dir /path/to/cache search "spirited away"
 
 `--cache-dir` and `--json` are accepted on every command. Options can precede or
 follow the query; quote multi-word queries. Use `--` before a query beginning with
-a hyphen. `--help` describes the commands and options.
+a hyphen. `--help` shows the commands, options, and example searches.
 
 - `update` always imports basics. `--aliases` adds alternate/localized titles and
   `--ratings` adds ratings and vote counts. Each update **replaces the full

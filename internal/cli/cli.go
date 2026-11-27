@@ -32,6 +32,15 @@ Commands:
   get tt0133093       Look up an exact title ID, including adult titles
   status              Show the last successful import date and dataset counts
 
+Search examples:
+  imdb search "spirited away"
+  imdb search tt0133093
+  imdb search "the matrix" --type movie --year 1999 --limit 5
+  imdb search "le voyage de chihiro" --include-aliases --region FR
+  imdb search matrix --genre Sci-Fi --min-votes 10000 --json
+
+For the alias and vote-count examples, first run imdb update --aliases --ratings.
+
 All commands accept --cache-dir DIR and --json. Flags may follow the query.
 Searches use a local Unicode-lowercased trigram index; queries shorter than three
 characters scan the snapshot. No search command downloads data.
