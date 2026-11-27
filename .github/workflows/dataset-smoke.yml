@@ -1,0 +1,40 @@
+name: IMDb dataset smoke test
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dataset-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  import-and-query:
+    name: Import and query current IMDb dataset
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - name: Build CLI
+        run: make build
+      - name: Import and verify known titles
+        env:
+          CACHE_DIR: ${{ runner.temp }}/imdb-live-dataset
+        run: |
+          set -euo pipefail
+          ./imdb --cache-dir "$CACHE_DIR" update
+          ./imdb --cache-dir "$CACHE_DIR" get tt0133093 --json |
+            jq -e '.id == "tt0133093" and .title == "The Matrix"'
+          ./imdb --cache-dir "$CACHE_DIR" search "spirited away" --type movie --json |
+            jq -e 'any(.[]; .id == "tt0245429")'
+          ./imdb --cache-dir "$CACHE_DIR" status --json |
+            jq -e 'any(.datasets[]; .name == "title.basics" and .rows > 0)'

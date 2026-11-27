@@ -1,0 +1,4 @@
+- [x] Review the command-line interface
+- [x] Improve POSIX-style stdin and pipeline support
+- [x] Add structured output formats
+- [x] Support searching and piping results to other tools

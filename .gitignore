@@ -1,0 +1,5 @@
+/imdb
+/imdb.exe
+/coverage.out
+/dist/
+*.test
