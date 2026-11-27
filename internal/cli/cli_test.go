@@ -1,0 +1,434 @@
+package cli
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/Ephigenia/imdb-cli/internal/dataset"
+	"github.com/Ephigenia/imdb-cli/internal/search"
+	"github.com/Ephigenia/imdb-cli/internal/store"
+)
+
+// Reordered headers and an extra column exercise name-based schema handling.
+const basics = `extra	primaryTitle	tconst	titleType	originalTitle	isAdult	startYear	endYear	runtimeMinutes	genres
+x	Spirited Away	tt0245429	movie	千と千尋の神隠し	0	2001	\N	125	Animation,Adventure,Family
+x	The Matrix	tt0133093	movie	The Matrix	0	1999	\N	136	Action,Sci-Fi
+x	The Matrix Reloaded	tt0234215	movie	The Matrix Reloaded	0	2003	\N	138	Action,Sci-Fi
+x	Amélie	tt0211915	movie	Le fabuleux destin d'Amélie Poulain	0	2001	\N	122	Comedy,Romance
+x	Amélie Nights	tt1000001	short	Amélie Nights	0	2020	\N	\N	\N
+x	A "quoted" title	tt1000002	movie	"Quoted"	0	\N	\N	\N	\N
+x	"Starts with a quote	tt1000003	movie	"Starts with a quote	0	1990	\N	90	Drama
+x	100%_Real	tt1000004	movie	100%_Real	0	2020	\N	90	Drama
+x	The Matrix Secret	tt1000005	movie	The Matrix Secret	1	2024	\N	90	Drama
+x	Matrix Unknown	tt1000006	novelType	Matrix Unknown	\N	\N	\N	\N	\N
+x	Series Name	tt1000007	tvSeries	Series Name	0	2000	2005	30	Comedy
+x	Broken numeric	tt1000008	movie	Broken numeric	0	not-a-year	\N	90	Drama
+x	Broken adult	tt1000009	movie	Broken adult	2	2000	\N	90	Drama
+x	Broken ID	wrong	movie	Broken ID	0	2000	\N	90	Drama
+`
+
+const aliases = `titleId	ordering	title	region	language	types	attributes	isOriginalTitle
+tt0245429	1	Le Voyage de Chihiro	FR	fr	\N	\N	0
+tt0245429	2	Le Voyage de Chihiro	FR	fr	\N	\N	0
+tt0245429	3	Chihiro voyage	CA	fr	\N	\N	0
+tt0211915	1	Amélie	FR	fr	\N	\N	0
+tt0133093	1	Matrice	FR	fr	\N	\N	0
+tt0234215	1	Matrice Reloaded	CA	fr	\N	\N	0
+tt9999999	1	Orphan	FR	fr	\N	\N	0
+`
+
+const ratings = `numVotes	tconst	averageRating
+900000	tt0245429	8.6
+2000000	tt0133093	8.7
+600000	tt0234215	7.2
+\N	tt0211915	\N
+100	tt1000001	NaN
+-1	tt1000002	5.0
+20	tt9999999	5.0
+`
+
+func compressed(t *testing.T, data string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := io.WriteString(w, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func fixtureSnapshot(t *testing.T, includeOptional bool) string {
+	t.Helper()
+	cache := t.TempDir()
+	path := filepath.Join(cache, store.Filename)
+	ctx := context.Background()
+	db, err := store.Create(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	datasets := []struct{ name, data string }{{"title.basics", basics}}
+	if includeOptional {
+		datasets = append(datasets, struct{ name, data string }{"title.akas", aliases}, struct{ name, data string }{"title.ratings", ratings})
+	}
+	status := store.Status{ImportedAt: "2026-01-02T03:04:05Z"}
+	for _, d := range datasets {
+		archive := filepath.Join(cache, d.name+".gz")
+		if err := os.WriteFile(archive, compressed(t, d.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stats, err := dataset.Import(ctx, db, archive, d.name, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status.Datasets = append(status.Datasets, stats)
+	}
+	if err := store.Finish(ctx, db, status); err != nil {
+		t.Fatal(err)
+	}
+	return cache
+}
+
+func run(t *testing.T, cache string, args ...string) (string, string, error) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	err := Run(context.Background(), append([]string{"--cache-dir", cache}, args...), &out, &stderr)
+	return out.String(), stderr.String(), err
+}
+
+func TestSearchAndGet(t *testing.T) {
+	cache := fixtureSnapshot(t, true)
+	tests := []struct {
+		name string
+		args []string
+		ids  []string
+	}{
+		{"primary Unicode case", []string{"SPIRITED AWAY"}, []string{"tt0245429"}},
+		{"original title", []string{"千と千尋"}, []string{"tt0245429"}},
+		{"exact ID", []string{"tt0133093"}, []string{"tt0133093"}},
+		{"rank before year", []string{"the matrix"}, []string{"tt0133093", "tt0234215"}},
+		{"type year genre limit", []string{"matrix", "--year", "1999", "--type", "movie", "--genre", "sci-fi", "--limit", "1"}, []string{"tt0133093"}},
+		{"aliases deduplicated", []string{"chihiro", "--include-aliases", "--region", "fr"}, []string{"tt0245429"}},
+		{"alias region excluded", []string{"reloaded", "--include-aliases", "--region", "FR"}, []string{}},
+		{"aliases opt in", []string{"chihiro"}, []string{}},
+		{"unicode normalization", []string{"AMÉLIE"}, []string{"tt0211915", "tt1000001"}},
+		{"no accent folding", []string{"amelie"}, []string{}},
+		{"quotes literal", []string{`"quoted"`}, []string{"tt1000002"}},
+		{"leading quote preserved", []string{`"Starts`}, []string{"tt1000003"}},
+		{"short query fallback", []string{"ÉL"}, []string{"tt1000001", "tt0211915"}},
+		{"wildcards literal", []string{"%_"}, []string{"tt1000004"}},
+		{"FTS-length punctuation literal", []string{"0%_"}, []string{"tt1000004"}},
+		{"FTS operators literal", []string{"matrix OR chihiro"}, []string{}},
+		{"SQL literal", []string{`' OR 1=1 --`}, []string{}},
+		{"min votes", []string{"matrix", "--min-votes", "1000000"}, []string{"tt0133093"}},
+		{"include adult and unknown", []string{"matrix", "--include-adult"}, []string{"tt1000005", "tt0234215", "tt0133093", "tt1000006"}},
+		{"open ended type", []string{"matrix", "--type", "novelType", "--include-adult"}, []string{"tt1000006"}},
+		{"limit", []string{"matrix", "--limit=1"}, []string{"tt0234215"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"search"}, tt.args...)
+			out, stderr, err := run(t, cache, append(args, "--json")...)
+			if err != nil {
+				t.Fatalf("%v; stderr: %s", err, stderr)
+			}
+			var titles []search.Title
+			if err := json.Unmarshal([]byte(out), &titles); err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(titles))
+			for _, title := range titles {
+				ids = append(ids, title.ID)
+			}
+			if !reflect.DeepEqual(ids, tt.ids) {
+				t.Fatalf("got %v, want %v; output: %s", ids, tt.ids, out)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr: %s", stderr)
+			}
+		})
+	}
+
+	out, _, err := run(t, cache, "search", "chihiro", "--include-aliases", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var titles []search.Title
+	if err := json.Unmarshal([]byte(out), &titles); err != nil {
+		t.Fatal(err)
+	}
+	if len(titles) != 1 || titles[0].MatchedAlias == nil || titles[0].Rating == nil ||
+		*titles[0].Rating != 8.6 || titles[0].Votes == nil || *titles[0].Votes != 900000 {
+		t.Fatalf("missing alias/rating enrichment: %s", out)
+	}
+	out, _, err = run(t, cache, "get", "tt1000002", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var title search.Title
+	if err := json.Unmarshal([]byte(out), &title); err != nil {
+		t.Fatal(err)
+	}
+	if title.StartYear != nil || title.RuntimeMinutes != nil || title.Rating != nil ||
+		title.Votes != nil || len(title.Genres) != 0 || title.Title != `A "quoted" title` ||
+		title.URL != "https://www.imdb.com/title/tt1000002/" {
+		t.Fatalf("incorrect missing fields/quotes/URL: %s", out)
+	}
+	if _, _, err := run(t, cache, "get", "tt1000005"); err != nil {
+		t.Fatalf("get must include adult titles: %v", err)
+	}
+	out, _, err = run(t, cache, "get", "tt1000007")
+	if err != nil || !strings.Contains(out, "2000-2005") {
+		t.Fatalf("year range output: %q, %v", out, err)
+	}
+	out, _, err = run(t, cache, "search", "spirited away")
+	for _, field := range []string{"tt0245429", "Spirited Away", "2001", "movie", "Animation,Adventure,Family", "8.6", "900000"} {
+		if err != nil || !strings.Contains(out, field) {
+			t.Fatalf("human output missing %q: %q, %v", field, out, err)
+		}
+	}
+}
+
+func TestStatusAndErrors(t *testing.T) {
+	cache := fixtureSnapshot(t, true)
+	out, _, err := run(t, cache, "status", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status store.Status
+	if err := json.Unmarshal([]byte(out), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.ImportedAt != "2026-01-02T03:04:05Z" || len(status.Datasets) != 3 ||
+		status.Datasets[0].Rows != 11 || status.Datasets[0].Skipped != 3 ||
+		status.Datasets[1].Rows != 6 || status.Datasets[1].Skipped != 1 ||
+		status.Datasets[2].Rows != 4 || status.Datasets[2].Skipped != 3 {
+		t.Fatalf("incorrect status: %s", out)
+	}
+	for _, args := range [][]string{
+		{"search", "matrix", "--limit", "0"},
+		{"search", "matrix", "--limit", "1001"},
+		{"search", "matrix", "--year", "-2"},
+		{"search", "matrix", "--year", "-1"},
+		{"search", "matrix", "--min-votes", "-1"},
+		{"search", "matrix", "--region", "FR"},
+		{"search", " "},
+		{"search", "matrix", "--type"},
+		{"search", "matrix", "--no-such-option"},
+		{"search", "too", "many", "arguments"},
+		{"get", "not-an-id"},
+		{"get", "tt9999999"},
+		{"update", "extra"},
+		{"not-a-command"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			out, _, err := run(t, cache, args...)
+			if err == nil || out != "" {
+				t.Fatalf("wanted explicit error and empty stdout; got %q, %v", out, err)
+			}
+		})
+	}
+	noOptional := fixtureSnapshot(t, false)
+	for _, flag := range [][]string{{"--include-aliases"}, {"--min-votes", "1"}} {
+		_, _, err := run(t, noOptional, append([]string{"search", "matrix"}, flag...)...)
+		if err == nil || !strings.Contains(err.Error(), "not imported") {
+			t.Fatalf("missing optional dataset must be explicit: %v", err)
+		}
+	}
+	empty := t.TempDir()
+	if _, _, err := run(t, empty, "search", "matrix"); err == nil || !strings.Contains(err.Error(), "update") {
+		t.Fatalf("missing snapshot should explain update: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(empty, store.Filename)); !os.IsNotExist(err) {
+		t.Fatalf("read commands must not create a database: %v", err)
+	}
+	out, _, err = run(t, cache, "search", "--json", "--", "-nothing")
+	if err != nil || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("dash-prefixed query: %q, %v", out, err)
+	}
+}
+
+func TestUpdateAtomicityAndValidators(t *testing.T) {
+	good := compressed(t, basics)
+	aka := compressed(t, aliases)
+	rating := compressed(t, ratings)
+	lastModified := "Fri, 02 Jan 2026 03:04:05 GMT"
+	badHeader := compressed(t, "tconst\tprimaryTitle\ntt1\tBroken\n")
+	badWidth := compressed(t, basics+"x\tbroken\n")
+	truncated := append([]byte(nil), good[:len(good)-5]...)
+	corrupt := append([]byte(nil), good...)
+	corrupt[len(corrupt)-8] ^= 0xff
+	empty := compressed(t, strings.SplitN(basics, "\n", 2)[0]+"\n")
+	mode := ""
+	requests := 0
+	sawConditional := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Header.Get("User-Agent") == "" {
+			t.Error("missing user agent")
+		}
+		if mode == "http" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if mode == "conditional" {
+			if r.Header.Get("If-None-Match") != `"fixture-v1"` || r.Header.Get("If-Modified-Since") != lastModified {
+				t.Error("missing conditional request validators")
+			}
+			sawConditional = true
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if mode == "force" && (r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "") {
+			t.Error("--force must bypass validators")
+		}
+		w.Header().Set("ETag", `"fixture-v1"`)
+		w.Header().Set("Last-Modified", lastModified)
+		data := good
+		switch r.URL.Path {
+		case "/title.akas.tsv.gz":
+			data = aka
+		case "/title.ratings.tsv.gz":
+			data = rating
+		}
+		switch mode {
+		case "header":
+			data = badHeader
+		case "width":
+			data = badWidth
+		case "truncated":
+			data = truncated
+		case "checksum":
+			data = corrupt
+		case "empty":
+			data = empty
+		case "short-http":
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)+100))
+		}
+		w.Write(data)
+	}))
+	defer server.Close()
+	cache := t.TempDir()
+	var progress bytes.Buffer
+	u := dataset.NewUpdater(cache, &progress)
+	u.BaseURL = server.URL
+	u.Client = server.Client()
+	ctx := context.Background()
+	status, err := u.Update(ctx, dataset.UpdateOptions{Aliases: true, Ratings: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ImportedAt == "" || len(status.Datasets) != 3 || requests != 3 {
+		t.Fatalf("bad successful update: %+v, requests: %d", status, requests)
+	}
+	if !strings.Contains(progress.String(), "skipped 3") {
+		t.Fatalf("skip counts not surfaced: %s", progress.String())
+	}
+	dbPath := filepath.Join(cache, store.Filename)
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []string{"http", "header", "width", "truncated", "checksum", "empty", "short-http"} {
+		t.Run(failure, func(t *testing.T) {
+			mode = failure
+			if _, err := u.Update(ctx, dataset.UpdateOptions{Force: true}); err == nil {
+				t.Fatal("wanted update failure")
+			}
+			after, err := os.ReadFile(dbPath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("failed update changed active database: %v", err)
+			}
+			out, _, err := run(t, cache, "get", "tt0133093", "--json")
+			if err != nil || !strings.Contains(out, "The Matrix") {
+				t.Fatalf("old snapshot unusable: %q, %v", out, err)
+			}
+			staging, err := filepath.Glob(filepath.Join(cache, ".snapshot-*"))
+			if err != nil || len(staging) != 0 {
+				t.Fatalf("staging files leaked: %v, %v", staging, err)
+			}
+			if _, err := os.Stat(filepath.Join(cache, ".update.lock")); !os.IsNotExist(err) {
+				t.Fatalf("lock leaked: %v", err)
+			}
+		})
+	}
+	mode = "force"
+	oldReader, err := store.Open(ctx, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldReader.Close()
+	_, updateErr := u.Update(ctx, dataset.UpdateOptions{Force: true})
+	if runtime.GOOS == "windows" {
+		if updateErr == nil || !strings.Contains(updateErr.Error(), "activate snapshot") {
+			t.Fatalf("Windows must reject replacement while a reader is open: %v", updateErr)
+		}
+	} else if updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	oldStatus, err := store.ReadStatus(ctx, oldReader)
+	if err != nil || len(oldStatus.Datasets) != 3 {
+		t.Fatalf("existing reader lost its original snapshot: %+v, %v", oldStatus, err)
+	}
+	if err := oldReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := u.Update(ctx, dataset.UpdateOptions{Force: true}); err != nil {
+			t.Fatalf("Windows replacement failed after closing reader: %v", err)
+		}
+	}
+	mode = "conditional"
+	if _, err := u.Update(ctx, dataset.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawConditional {
+		t.Fatal("did not reuse cached archive")
+	}
+	db, err := store.Open(ctx, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	final, err := store.ReadStatus(ctx, db)
+	if err != nil || len(final.Datasets) != 1 {
+		t.Fatalf("optional datasets must reflect current flags: %+v, %v", final, err)
+	}
+}
+
+func TestUpdateLockAndCancellation(t *testing.T) {
+	cache := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cache, ".update.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	u := dataset.NewUpdater(cache, io.Discard)
+	if _, err := u.Update(context.Background(), dataset.UpdateOptions{}); err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("concurrent update should be rejected: %v", err)
+	}
+	if err := os.Remove(filepath.Join(cache, ".update.lock")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := u.Update(ctx, dataset.UpdateOptions{}); err == nil {
+		t.Fatal("cancelled update must fail")
+	}
+	if _, err := os.Stat(filepath.Join(cache, store.Filename)); !os.IsNotExist(err) {
+		t.Fatalf("cancelled update activated database: %v", err)
+	}
+}

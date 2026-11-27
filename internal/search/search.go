@@ -1,0 +1,175 @@
+package search
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/Ephigenia/imdb-cli/internal/dataset"
+	"github.com/Ephigenia/imdb-cli/internal/store"
+)
+
+type Options struct {
+	Query          string
+	Type           string
+	Year           int
+	Genre          string
+	Region         string
+	IncludeAdult   bool
+	IncludeAliases bool
+	MinVotes       int64
+	Limit          int
+}
+
+type Title struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	OriginalTitle  string   `json:"original_title"`
+	Type           string   `json:"type"`
+	Adult          *bool    `json:"is_adult"`
+	StartYear      *int64   `json:"start_year"`
+	EndYear        *int64   `json:"end_year"`
+	RuntimeMinutes *int64   `json:"runtime_minutes"`
+	Genres         []string `json:"genres"`
+	Rating         *float64 `json:"rating"`
+	Votes          *int64   `json:"votes"`
+	MatchedAlias   *string  `json:"matched_alias"`
+	URL            string   `json:"url"`
+}
+
+const projection = `t.tconst,t.primary_title,t.original_title,t.title_type,t.is_adult,
+	t.start_year,t.end_year,t.runtime_minutes,t.genres,r.average_rating,r.num_votes,`
+
+func Search(ctx context.Context, db *sql.DB, o Options) ([]Title, error) {
+	q := strings.ToLower(strings.TrimSpace(o.Query))
+	if q == "" {
+		return nil, errors.New("search query must not be empty")
+	}
+	if o.Limit < 1 || o.Limit > 1000 {
+		return nil, errors.New("--limit must be between 1 and 1000")
+	}
+	if o.Year < -1 || o.MinVotes < 0 {
+		return nil, errors.New("--year and --min-votes must be nonnegative")
+	}
+	if o.Region != "" && !o.IncludeAliases {
+		return nil, errors.New("--region requires --include-aliases")
+	}
+	if o.IncludeAliases || o.MinVotes > 0 {
+		status, err := store.ReadStatus(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+		has := make(map[string]bool)
+		for _, d := range status.Datasets {
+			has[d.Name] = true
+		}
+		if o.IncludeAliases && !has["title.akas"] {
+			return nil, errors.New("aliases are not imported; run imdb update --aliases")
+		}
+		if o.MinVotes > 0 && !has["title.ratings"] {
+			return nil, errors.New("ratings are not imported; run imdb update --ratings")
+		}
+	}
+	titleMatch := "instr(t.search_primary,?)>0 OR instr(t.search_original,?)>0"
+	aliasMatch := "instr(a.search_title,?)>0"
+	titleArgs := []any{q, q}
+	aliasArgs := []any{q}
+	if utf8.RuneCountInString(q) >= 3 {
+		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		titleMatch = "t.rowid IN (SELECT rowid FROM title_fts WHERE title_fts MATCH ?)"
+		aliasMatch = "a.rowid IN (SELECT rowid FROM alias_fts WHERE alias_fts MATCH ?)"
+		titleArgs = []any{phrase}
+		aliasArgs = []any{phrase}
+	}
+	query := `WITH hits AS (
+		SELECT t.tconst, CASE WHEN t.tconst=? THEN 0 WHEN t.search_primary=? THEN 1
+		WHEN t.search_original=? THEN 2 ELSE 3 END AS rank, NULL AS matched_alias
+		FROM titles t WHERE t.tconst=? OR (` + titleMatch + `)`
+	args := []any{q, q, q, q}
+	args = append(args, titleArgs...)
+	if o.IncludeAliases {
+		query += ` UNION ALL SELECT a.title_id,4,MIN(a.title) FROM aliases a WHERE (` + aliasMatch + `)`
+		args = append(args, aliasArgs...)
+		if o.Region != "" {
+			query += " AND a.region=?"
+			args = append(args, strings.ToUpper(o.Region))
+		}
+		query += " GROUP BY a.title_id"
+	}
+	query += `), matches AS (
+		SELECT tconst,MIN(rank) AS rank,MIN(matched_alias) AS matched_alias FROM hits GROUP BY tconst
+	) SELECT ` + projection + `m.matched_alias FROM matches m
+	JOIN titles t ON t.tconst=m.tconst LEFT JOIN ratings r ON r.tconst=t.tconst WHERE 1=1`
+	if !o.IncludeAdult {
+		query += " AND t.is_adult=0"
+	}
+	if o.Type != "" {
+		query += " AND t.title_type=?"
+		args = append(args, o.Type)
+	}
+	if o.Year >= 0 {
+		query += " AND t.start_year=?"
+		args = append(args, o.Year)
+	}
+	if o.Genre != "" {
+		query += " AND instr(','||lower(t.genres)||',',','||?||',')>0"
+		args = append(args, strings.ToLower(o.Genre))
+	}
+	if o.Region != "" {
+		query += " AND EXISTS(SELECT 1 FROM aliases a WHERE a.title_id=t.tconst AND a.region=?)"
+		args = append(args, strings.ToUpper(o.Region))
+	}
+	if o.MinVotes > 0 {
+		query += " AND r.num_votes>=?"
+		args = append(args, o.MinVotes)
+	}
+	query += " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst LIMIT ?"
+	args = append(args, o.Limit)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search snapshot: %w", err)
+	}
+	defer rows.Close()
+	results := make([]Title, 0)
+	for rows.Next() {
+		title, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, title)
+	}
+	return results, rows.Err()
+}
+
+func Get(ctx context.Context, db *sql.DB, id string) (Title, error) {
+	if !dataset.ValidID(id) {
+		return Title{}, fmt.Errorf("invalid IMDb title ID %q (expected tt followed by digits)", id)
+	}
+	row := db.QueryRowContext(ctx, "SELECT "+projection+`NULL FROM titles t
+		LEFT JOIN ratings r ON r.tconst=t.tconst WHERE t.tconst=?`, id)
+	title, err := scan(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Title{}, fmt.Errorf("title %s not found in local snapshot", id)
+	}
+	return title, err
+}
+
+type scanner interface {
+	Scan(...any) error
+}
+
+func scan(row scanner) (Title, error) {
+	var t Title
+	var genres string
+	err := row.Scan(&t.ID, &t.Title, &t.OriginalTitle, &t.Type, &t.Adult,
+		&t.StartYear, &t.EndYear, &t.RuntimeMinutes, &genres, &t.Rating, &t.Votes, &t.MatchedAlias)
+	t.Genres = []string{}
+	if genres != "" {
+		t.Genres = strings.Split(genres, ",")
+	}
+	t.URL = "https://www.imdb.com/title/" + t.ID + "/"
+	return t, err
+}
