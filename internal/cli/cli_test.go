@@ -81,7 +81,11 @@ func fixtureSnapshot(t *testing.T, includeOptional bool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	datasets := []struct{ name, data string }{{"title.basics", basics}}
 	if includeOptional {
 		datasets = append(datasets, struct{ name, data string }{"title.akas", aliases}, struct{ name, data string }{"title.ratings", ratings})
@@ -406,7 +410,11 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	final, err := store.ReadStatus(ctx, db)
 	if err != nil || len(final.Datasets) != 1 {
 		t.Fatalf("optional datasets must reflect current flags: %+v, %v", final, err)
@@ -488,7 +496,11 @@ func BenchmarkSearch(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			b.Error(err)
+		}
+	}()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

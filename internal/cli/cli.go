@@ -52,7 +52,7 @@ IMDb data is for personal, non-commercial use; see README for terms.
 
 var version = "dev"
 
-func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
+func Run(ctx context.Context, args []string, out, stderr io.Writer) (retErr error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return fmt.Errorf("find user cache directory: %w", err)
@@ -81,7 +81,7 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(stderr, help)
-		fmt.Fprintf(stderr, "\n%s options:\n", command)
+		_, _ = fmt.Fprintf(stderr, "\n%s options:\n", command)
 		fs.PrintDefaults()
 	}
 	fs.StringVar(&cache, "cache-dir", cache, "local dataset cache")
@@ -146,7 +146,9 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() {
+		retErr = errors.Join(retErr, db.Close())
+	}()
 	switch command {
 	case "status":
 		status, err := store.ReadStatus(ctx, db)
