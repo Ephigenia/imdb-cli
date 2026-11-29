@@ -7,7 +7,7 @@ VERSION ?= dev
 EXE := $(if $(filter windows,$(GOOS)),.exe,)
 ARCHIVE := imdb_$(VERSION)_$(GOOS)_$(GOARCH)
 VERSION_LDFLAGS := -X github.com/Ephigenia/imdb-cli/internal/cli.version=$(VERSION)
-GOVULNCHECK_VERSION ?= v1.1.4
+GOVULNCHECK_VERSION ?= v1.10.0
 
 .PHONY: help build install run test test-race benchmark coverage fmt fmt-check vet lint workflow-lint vuln check tidy dist clean
 

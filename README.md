@@ -133,9 +133,10 @@ The Makefile requires Make and a POSIX shell; on Windows, use a compatible
 environment or run the underlying Go commands (`go test ./...`, `go vet ./...`,
 `go build ./cmd/imdb`) directly. `lint` checks gofmt formatting, go vet, and
 golangci-lint (staticcheck, errcheck, gosec, and errorlint). `workflow-lint`
-requires actionlint; `vuln` runs govulncheck. `check` also runs race-enabled tests
-and builds without CGO. `benchmark` reports indexed-search timings on a generated
-30,000-title dataset; timings are informational, not pass/fail thresholds.
+requires actionlint; `vuln` runs govulncheck and requires Go 1.26 or newer
+(the project itself supports Go 1.24 and newer). `check` also runs race-enabled
+tests and builds without CGO. `benchmark` reports indexed-search timings on a
+generated 30,000-title dataset; timings are informational, not pass/fail thresholds.
 `make fmt` formats sources, `make tidy` updates module files, and `make clean`
 removes generated binaries, coverage output, and release packages.
 
