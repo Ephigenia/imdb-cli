@@ -1,0 +1,4 @@
+- review command line interface
+- check more posix compatibel things like read from stdin etc.
+- add additional and more structure output formats
+- use case: search and then grep
