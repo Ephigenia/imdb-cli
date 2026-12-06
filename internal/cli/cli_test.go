@@ -741,7 +741,7 @@ func BenchmarkSearch(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := search.Search(ctx, db, search.Options{Query: "matrix", Limit: 20}); err != nil {
+		if _, err := search.Search(ctx, db, store.Capabilities{}, search.Options{Query: "matrix", Limit: 20}); err != nil {
 			b.Fatal(err)
 		}
 	}

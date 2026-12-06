@@ -35,6 +35,30 @@ type Status struct {
 	Datasets   []Dataset `json:"datasets"`
 }
 
+// Capabilities reports which optional snapshot features are available,
+// derived from the dataset names recorded at import time.
+type Capabilities struct {
+	Aliases  bool
+	Ratings  bool
+	Episodes bool
+}
+
+// Capabilities derives feature availability from the imported datasets.
+func (s Status) Capabilities() Capabilities {
+	var c Capabilities
+	for _, d := range s.Datasets {
+		switch d.Name {
+		case DatasetAkas:
+			c.Aliases = true
+		case DatasetRatings:
+			c.Ratings = true
+		case DatasetEpisode:
+			c.Episodes = true
+		}
+	}
+	return c
+}
+
 const schema = `
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE titles (

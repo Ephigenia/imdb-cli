@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/Ephigenia/imdb-cli/internal/dataset"
+	"github.com/Ephigenia/imdb-cli/internal/imdbid"
 	"github.com/Ephigenia/imdb-cli/internal/search"
 	"github.com/Ephigenia/imdb-cli/internal/store"
 )
@@ -321,25 +322,10 @@ func parseCommand(command, cache string, args []string) (*parsedCommand, error) 
 	if maxAgeSet && p.maxAge == "" {
 		return nil, usage(errors.New("--max-age must not be empty"))
 	}
-	if limit < search.MinLimit || limit > search.MaxLimit {
-		return nil, usage(errors.New("--limit must be between 1 and 1000"))
-	}
-	if p.options.MinVotes < 0 {
-		return nil, usage(errors.New("--min-votes must be nonnegative"))
-	}
+	// An explicit negative --season must fail even though -1 is the
+	// internal "unset" sentinel accepted by search.Options.
 	if seasonSet && p.options.Season < 0 {
 		return nil, usage(errors.New("--season must be nonnegative"))
-	}
-	if math.IsNaN(p.options.MinRating) || math.IsInf(p.options.MinRating, 0) ||
-		p.options.MinRating < 0 || p.options.MinRating > 10 {
-		return nil, usage(errors.New("--min-rating must be between 0 and 10"))
-	}
-	if p.options.Region != "" && !p.options.IncludeAliases {
-		return nil, usage(errors.New("--region requires --include-aliases"))
-	}
-	if p.options.Sort != "" && p.options.Sort != "votes" && p.options.Sort != "rating" &&
-		p.options.Sort != "year" && p.options.Sort != "title" {
-		return nil, usage(errors.New("--sort must be votes, rating, year, or title"))
 	}
 	if *yearArg != "" {
 		if err := parseYear(*yearArg, &p.options); err != nil {
@@ -421,11 +407,21 @@ func runSearch(ctx context.Context, p *parsedCommand, in io.Reader, out io.Write
 	if fs.NArg() == 0 && p.options.Exact {
 		return usage(errors.New("--exact requires a search query"))
 	}
+	// search.Options owns the filter rules; surface violations as usage
+	// errors before touching the snapshot.
+	if err := p.options.ValidateFilters(); err != nil {
+		return usage(err)
+	}
 	db, err := store.Open(ctx, p.cache)
 	if err != nil {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, db.Close()) }()
+	status, err := store.ReadStatus(ctx, db)
+	if err != nil {
+		return err
+	}
+	caps := status.Capabilities()
 	batch := fs.Arg(0) == "-"
 	var results []search.Title
 	if batch {
@@ -434,7 +430,7 @@ func runSearch(ctx context.Context, p *parsedCommand, in io.Reader, out io.Write
 			return readErr
 		}
 		for _, query := range queries {
-			found, searchErr := search.Search(ctx, db, withQuery(p.options, query))
+			found, searchErr := search.Search(ctx, db, caps, withQuery(p.options, query))
 			if searchErr != nil {
 				return searchErr
 			}
@@ -445,7 +441,7 @@ func runSearch(ctx context.Context, p *parsedCommand, in io.Reader, out io.Write
 		}
 	} else {
 		p.options.Query = fs.Arg(0)
-		results, err = search.Search(ctx, db, p.options)
+		results, err = search.Search(ctx, db, caps, p.options)
 		if err != nil {
 			return err
 		}
@@ -492,6 +488,11 @@ func runGet(ctx context.Context, p *parsedCommand, in io.Reader, out, stderr io.
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, db.Close()) }()
+	status, err := store.ReadStatus(ctx, db)
+	if err != nil {
+		return err
+	}
+	caps := status.Capabilities()
 	results := make([]search.Title, 0, len(ids))
 	missing := 0
 	for _, rawID := range ids {
@@ -499,7 +500,7 @@ func runGet(ctx context.Context, p *parsedCommand, in io.Reader, out, stderr io.
 		if err != nil {
 			return usage(err)
 		}
-		title, err := search.Get(ctx, db, id)
+		title, err := search.Get(ctx, db, caps, id)
 		if errors.Is(err, search.ErrNotFound) {
 			if _, writeErr := fmt.Fprintf(stderr, "imdb: %s\n", err); writeErr != nil {
 				return fmt.Errorf("report missing title: %w", writeErr)
@@ -696,7 +697,7 @@ func normalizeID(value string) (string, error) {
 		}
 		value = parts[1]
 	}
-	if !dataset.ValidID(value) {
+	if !imdbid.Valid(value) {
 		return "", fmt.Errorf("invalid IMDb title ID %q (expected tt followed by digits or an IMDb title URL)", value)
 	}
 	return value, nil

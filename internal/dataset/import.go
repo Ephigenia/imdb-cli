@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Ephigenia/imdb-cli/internal/imdbid"
 	"github.com/Ephigenia/imdb-cli/internal/store"
 )
 
@@ -32,18 +33,6 @@ var inserts = map[string]string{
 	store.DatasetEpisode: `INSERT INTO episodes(tconst,parent_tconst,season_number,episode_number)
 		SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)
 		AND EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
-}
-
-func ValidID(id string) bool {
-	if !strings.HasPrefix(id, "tt") || len(id) <= 2 {
-		return false
-	}
-	for _, c := range id[2:] {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 const (
@@ -194,14 +183,14 @@ func values(name string, get func(string) string) ([]any, bool) {
 		start, b := integer(get("startYear"))
 		end, c := integer(get("endYear"))
 		runtime, d := integer(get("runtimeMinutes"))
-		if !ValidID(id) || title == "" || get("titleType") == "" || !a || !b || !c || !d ||
+		if !imdbid.Valid(id) || title == "" || get("titleType") == "" || !a || !b || !c || !d ||
 			(adult != nil && *adult != 0 && *adult != 1) {
 			return nil, false
 		}
 		return []any{id, get("titleType"), title, original, adult, start, end, runtime, get("genres"), strings.ToLower(title), strings.ToLower(original)}, true
 	case store.DatasetAkas:
 		id, title := get("titleId"), get("title")
-		return []any{id, title, get("region"), get("language"), strings.ToLower(title), id}, ValidID(id) && title != ""
+		return []any{id, title, get("region"), get("language"), strings.ToLower(title), id}, imdbid.Valid(id) && title != ""
 	case store.DatasetRatings:
 		id := get("tconst")
 		votes, valid := integer(get("numVotes"))
@@ -213,12 +202,12 @@ func values(name string, get func(string) string) ([]any, bool) {
 			}
 			rating = &n
 		}
-		return []any{id, rating, votes, id}, valid && ValidID(id)
+		return []any{id, rating, votes, id}, valid && imdbid.Valid(id)
 	case store.DatasetEpisode:
 		id, parent := get("tconst"), get("parentTconst")
 		season, a := integer(get("seasonNumber"))
 		episode, b := integer(get("episodeNumber"))
-		return []any{id, parent, season, episode, id, parent}, a && b && ValidID(id) && ValidID(parent)
+		return []any{id, parent, season, episode, id, parent}, a && b && imdbid.Valid(id) && imdbid.Valid(parent)
 	}
 	return nil, false
 }

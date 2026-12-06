@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Ephigenia/imdb-cli/internal/dataset"
+	"github.com/Ephigenia/imdb-cli/internal/imdbid"
 	"github.com/Ephigenia/imdb-cli/internal/store"
 )
 
@@ -74,55 +74,79 @@ func episodeProjection(imported bool) (string, string) {
 	return `NULL,NULL,`, ""
 }
 
-func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr error) {
-	q := strings.ToLower(strings.TrimSpace(o.Query))
-	if q == "" && o.ParentTconst == "" {
-		return nil, errors.New("search query must not be empty")
-	}
-	if q == "" && o.Exact {
-		return nil, errors.New("--exact requires a search query")
-	}
+// ValidateFilters checks every option rule that does not involve the
+// query. It is the single owner of these rules; the CLI surfaces its
+// errors as usage errors.
+func (o Options) ValidateFilters() error {
 	if o.Limit < MinLimit || o.Limit > MaxLimit {
-		return nil, errors.New("--limit must be between 1 and 1000")
+		return errors.New("--limit must be between 1 and 1000")
 	}
-	if o.Year < -1 || o.Season < -1 || o.YearFrom < 0 || o.YearTo < 0 || o.MinVotes < 0 ||
-		math.IsNaN(o.MinRating) || math.IsInf(o.MinRating, 0) || o.MinRating < 0 || o.MinRating > 10 {
-		return nil, errors.New("year, season, and vote thresholds must be nonnegative; --min-rating must be between 0 and 10")
+	if o.MinVotes < 0 {
+		return errors.New("--min-votes must be nonnegative")
+	}
+	if o.Year < -1 || o.YearFrom < 0 || o.YearTo < 0 {
+		return errors.New("--year must be a nonnegative year or FROM..TO range")
 	}
 	if o.YearRange && o.YearFrom > o.YearTo {
-		return nil, errors.New("--year range start must not exceed its end")
+		return errors.New("--year range start must not exceed its end")
+	}
+	if o.Season < -1 {
+		return errors.New("--season must be nonnegative")
+	}
+	if math.IsNaN(o.MinRating) || math.IsInf(o.MinRating, 0) || o.MinRating < 0 || o.MinRating > 10 {
+		return errors.New("--min-rating must be between 0 and 10")
 	}
 	if o.Sort != "" && o.Sort != "votes" && o.Sort != "rating" && o.Sort != "year" && o.Sort != "title" {
-		return nil, errors.New("--sort must be votes, rating, year, or title")
+		return errors.New("--sort must be votes, rating, year, or title")
 	}
 	if o.Region != "" && !o.IncludeAliases {
-		return nil, errors.New("--region requires --include-aliases")
+		return errors.New("--region requires --include-aliases")
 	}
-	if o.ParentTconst != "" && !dataset.ValidID(o.ParentTconst) {
-		return nil, errors.New("--parent must be an IMDb title ID (tt followed by digits)")
+	if o.ParentTconst != "" && !imdbid.Valid(o.ParentTconst) {
+		return errors.New("--parent must be an IMDb title ID (tt followed by digits)")
 	}
-	needsAliases := o.IncludeAliases
-	status, err := store.ReadStatus(ctx, db)
-	if err != nil {
+	return nil
+}
+
+// Validate checks all option rules, including the query/parent requirement.
+func (o Options) Validate() error {
+	if err := o.ValidateFilters(); err != nil {
+		return err
+	}
+	q := strings.TrimSpace(o.Query)
+	if q == "" && o.ParentTconst == "" {
+		return errors.New("search query must not be empty")
+	}
+	if q == "" && o.Exact {
+		return errors.New("--exact requires a search query")
+	}
+	return nil
+}
+
+// requireCapabilities rejects options whose features are missing from the
+// local snapshot.
+func (o Options) requireCapabilities(caps store.Capabilities) error {
+	if o.IncludeAliases && !caps.Aliases {
+		return errors.New("aliases are not imported; run imdb update --aliases")
+	}
+	if (o.MinVotes > 0 || o.MinRatingSet) && !caps.Ratings {
+		return errors.New("ratings are not imported; run imdb update --ratings")
+	}
+	if (o.ParentTconst != "" || o.Season >= 0) && !caps.Episodes {
+		return errors.New("episode relationships are not imported; run imdb update")
+	}
+	return nil
+}
+
+func Search(ctx context.Context, db *sql.DB, caps store.Capabilities, o Options) (results []Title, retErr error) {
+	if err := o.Validate(); err != nil {
 		return nil, err
 	}
-	has := make(map[string]bool)
-	for _, d := range status.Datasets {
-		has[d.Name] = true
+	if err := o.requireCapabilities(caps); err != nil {
+		return nil, err
 	}
-	if needsAliases && !has[store.DatasetAkas] {
-		return nil, errors.New("aliases are not imported; run imdb update --aliases")
-	}
-	if o.MinVotes > 0 && !has[store.DatasetRatings] {
-		return nil, errors.New("ratings are not imported; run imdb update --ratings")
-	}
-	if o.MinRatingSet && !has[store.DatasetRatings] {
-		return nil, errors.New("ratings are not imported; run imdb update --ratings")
-	}
-	if (o.ParentTconst != "" || o.Season >= 0) && !has[store.DatasetEpisode] {
-		return nil, errors.New("episode relationships are not imported; run imdb update")
-	}
-	episodeFields, episodeJoin := episodeProjection(has[store.DatasetEpisode])
+	q := strings.ToLower(strings.TrimSpace(o.Query))
+	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
 	titleMatch := "instr(t.search_primary,?)>0 OR instr(t.search_original,?)>0"
 	aliasMatch := "instr(a.search_title,?)>0"
 	titleArgs := []any{q, q}
@@ -254,22 +278,11 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
-func Get(ctx context.Context, db *sql.DB, id string) (Title, error) {
-	if !dataset.ValidID(id) {
+func Get(ctx context.Context, db *sql.DB, caps store.Capabilities, id string) (Title, error) {
+	if !imdbid.Valid(id) {
 		return Title{}, fmt.Errorf("invalid IMDb title ID %q (expected tt followed by digits)", id)
 	}
-	status, err := store.ReadStatus(ctx, db)
-	if err != nil {
-		return Title{}, err
-	}
-	hasEpisodes := false
-	for _, d := range status.Datasets {
-		if d.Name == store.DatasetEpisode {
-			hasEpisodes = true
-			break
-		}
-	}
-	episodeFields, episodeJoin := episodeProjection(hasEpisodes)
+	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
 	row := db.QueryRowContext(ctx, "SELECT "+titleProjection+episodeFields+`NULL FROM titles t
 		LEFT JOIN ratings r ON r.tconst=t.tconst`+episodeJoin+` WHERE t.tconst=?`, id)
 	title, err := scan(row)
