@@ -127,7 +127,7 @@ func fixtureSnapshot(t *testing.T, includeOptional bool) string {
 func run(t *testing.T, cache string, args ...string) (string, string, error) {
 	t.Helper()
 	var out, stderr bytes.Buffer
-	err := Run(context.Background(), append([]string{"--cache-dir", cache}, args...), &out, &stderr)
+	err := RunWithIO(context.Background(), append([]string{"--cache-dir", cache}, args...), strings.NewReader(""), &out, &stderr)
 	return out.String(), stderr.String(), err
 }
 

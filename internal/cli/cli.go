@@ -81,19 +81,23 @@ func (s *stringList) Set(value string) error {
 	return nil
 }
 
-func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
-	return RunWithIO(ctx, args, os.Stdin, out, stderr)
+// resolveCacheDir returns the dataset cache directory, honoring
+// IMDB_CACHE_DIR before falling back to the user cache directory.
+func resolveCacheDir() (string, error) {
+	if cache := os.Getenv("IMDB_CACHE_DIR"); cache != "" {
+		return cache, nil
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("find user cache directory: %w", err)
+	}
+	return filepath.Join(cache, "imdb-cli"), nil
 }
 
-func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) (retErr error) {
-	cache := os.Getenv("IMDB_CACHE_DIR")
-	if cache == "" {
-		var err error
-		cache, err = os.UserCacheDir()
-		if err != nil {
-			return fmt.Errorf("find user cache directory: %w", err)
-		}
-		cache = filepath.Join(cache, "imdb-cli")
+func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
+	cache, err := resolveCacheDir()
+	if err != nil {
+		return err
 	}
 	global := flag.NewFlagSet("imdb", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
@@ -110,53 +114,129 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		_, err := io.WriteString(out, help)
 		return err
 	}
-	if args[0] == "help" {
-		if len(args) == 1 {
-			_, err := io.WriteString(out, help)
-			return err
-		}
-		if len(args) != 2 {
-			return usage(errors.New("help expects at most one command"))
-		}
-		text, ok := commandHelp[args[1]]
-		if !ok {
-			return usage(fmt.Errorf("unknown command %q; run imdb help", args[1]))
-		}
-		_, err := io.WriteString(out, text)
-		return err
-	}
 	command := args[0]
-	if command == "completion" {
-		if (len(args) == 2 && (args[1] == "--help" || args[1] == "-h")) ||
-			(len(args) == 3 && (args[2] == "--help" || args[2] == "-h")) {
-			_, err := io.WriteString(out, commandHelp[command])
-			return err
-		}
-		if len(args) != 2 {
-			return usage(errors.New("completion expects one shell: bash, zsh, or fish"))
-		}
-		if err := writeCompletion(out, args[1]); err != nil {
-			return usage(err)
-		}
-		return nil
-	}
-	if command != "search" && command != "get" &&
-		command != "update" && command != "status" && command != "version" {
+	switch command {
+	case "help":
+		return runHelp(out, args[1:])
+	case "completion":
+		return runCompletion(out, args[1:])
+	case "search", "get", "update", "status", "version":
+	default:
 		return usage(fmt.Errorf("unknown command %q; run imdb help", command))
 	}
+	p, err := parseCommand(command, cache, args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		_, writeErr := io.WriteString(out, commandHelp[command])
+		return writeErr
+	}
+	if err != nil {
+		return err
+	}
+	switch command {
+	case "update":
+		return runUpdate(ctx, p, out, stderr)
+	case "version":
+		return runVersion(p, out)
+	case "status":
+		return runStatus(ctx, p, out)
+	case "search":
+		return runSearch(ctx, p, in, out)
+	default:
+		return runGet(ctx, p, in, out, stderr)
+	}
+}
+
+func runHelp(out io.Writer, args []string) error {
+	if len(args) == 0 {
+		_, err := io.WriteString(out, help)
+		return err
+	}
+	if len(args) != 1 {
+		return usage(errors.New("help expects at most one command"))
+	}
+	text, ok := commandHelp[args[0]]
+	if !ok {
+		return usage(fmt.Errorf("unknown command %q; run imdb help", args[0]))
+	}
+	_, err := io.WriteString(out, text)
+	return err
+}
+
+func isHelpFlag(arg string) bool { return arg == "--help" || arg == "-h" }
+
+func runCompletion(out io.Writer, args []string) error {
+	if (len(args) == 1 && isHelpFlag(args[0])) || (len(args) == 2 && isHelpFlag(args[1])) {
+		_, err := io.WriteString(out, commandHelp["completion"])
+		return err
+	}
+	if len(args) != 1 {
+		return usage(errors.New("completion expects one shell: bash, zsh, or fish"))
+	}
+	if err := writeCompletion(out, args[0]); err != nil {
+		return usage(err)
+	}
+	return nil
+}
+
+// parsedCommand holds everything parsed and validated from a command
+// invocation; the runners consume it without touching flag state again.
+type parsedCommand struct {
+	fs       *flag.FlagSet
+	cache    string
+	json     bool
+	format   string
+	fields   []string // nil when --fields was not given
+	noHeader bool
+	quiet    bool
+	maxAge   string
+	options  search.Options
+	update   dataset.UpdateOptions
+}
+
+// allowedFlags returns the flags each command accepts. All commands share
+// one FlagSet so that a misplaced flag yields "not valid for" instead of a
+// generic parse error.
+func allowedFlags(command string) map[string]bool {
+	allowed := map[string]bool{"cache-dir": true, "json": true}
+	if command == "search" || command == "get" {
+		for _, name := range []string{"format", "fields", "no-header", "quiet", "q"} {
+			allowed[name] = true
+		}
+	}
+	switch command {
+	case "search":
+		for _, name := range []string{
+			"type", "t", "year", "y", "genre", "limit", "n", "include-adult",
+			"include-aliases", "region", "parent", "season", "min-votes", "min-rating", "sort", "exact",
+		} {
+			allowed[name] = true
+		}
+	case "update":
+		for _, name := range []string{"aliases", "ratings", "no-aliases", "no-ratings", "force"} {
+			allowed[name] = true
+		}
+	case "status":
+		allowed["max-age"] = true
+		allowed["quiet"] = true
+		allowed["q"] = true
+	}
+	return allowed
+}
+
+func parseCommand(command, cache string, args []string) (*parsedCommand, error) {
+	p := &parsedCommand{cache: cache}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&cache, "cache-dir", cache, "local dataset cache")
-	jsonOutput := fs.Bool("json", false, "output JSON")
-	format := fs.String("format", "table", "output format: table, tsv, csv, json, jsonl, id")
+	p.fs = fs
+	fs.StringVar(&p.cache, "cache-dir", cache, "local dataset cache")
+	fs.BoolVar(&p.json, "json", false, "output JSON")
+	fs.StringVar(&p.format, "format", "table", "output format: table, tsv, csv, json, jsonl, id")
 	fieldsArg := fs.String("fields", "", "comma-separated output fields")
-	noHeader := fs.Bool("no-header", false, "omit delimited output headers")
-	quiet := fs.Bool("quiet", false, "suppress output; return success only when results exist")
-	fs.BoolVar(quiet, "q", false, "suppress output")
+	fs.BoolVar(&p.noHeader, "no-header", false, "omit delimited output headers")
+	fs.BoolVar(&p.quiet, "quiet", false, "suppress output; return success only when results exist")
+	fs.BoolVar(&p.quiet, "q", false, "suppress output")
 
-	var options search.Options
-	options.Year = -1
-	var update dataset.UpdateOptions
+	p.options.Year = -1
 	var types, genres stringList
 	yearArg := fs.String("year", "", "start year or inclusive FROM..TO range")
 	fs.StringVar(yearArg, "y", "", "start year or inclusive range")
@@ -166,75 +246,53 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	fs.Var(&types, "type", "title type; repeat or comma-separate values")
 	fs.Var(&types, "t", "title type")
 	fs.Var(&genres, "genre", "exact genre; repeat or comma-separate values")
-	fs.StringVar(&options.ParentTconst, "parent", "", "only titles belonging to this TV series ID")
-	fs.IntVar(&options.Season, "season", -1, "only episodes with this season number")
-	fs.BoolVar(&options.IncludeAdult, "include-adult", false, "include adult and unknown-adult titles")
-	fs.BoolVar(&options.IncludeAliases, "include-aliases", false, "search imported alternate titles")
-	fs.StringVar(&options.Region, "region", "", "alias region; requires --include-aliases")
-	fs.Int64Var(&options.MinVotes, "min-votes", 0, "minimum votes; requires imported ratings")
-	fs.Float64Var(&options.MinRating, "min-rating", 0, "minimum IMDb rating (0-10); requires imported ratings")
-	fs.StringVar(&options.Sort, "sort", "", "sort by votes, rating, year, or title")
-	fs.BoolVar(&options.Exact, "exact", false, "match complete titles instead of substrings")
-	fs.BoolVar(&update.Aliases, "aliases", false, "download and import alternate titles")
-	fs.BoolVar(&update.Ratings, "ratings", false, "download and import ratings")
-	fs.BoolVar(&update.DropAliases, "no-aliases", false, "remove aliases from the refreshed snapshot")
-	fs.BoolVar(&update.DropRatings, "no-ratings", false, "remove ratings from the refreshed snapshot")
-	fs.BoolVar(&update.Force, "force", false, "download even if the cached archive is unchanged")
-	maxAge := fs.String("max-age", "", "fail if snapshot is older than this duration (e.g. 7d)")
-	if err := parseInterspersed(fs, expandShortFlags(fs, args[1:])); err != nil {
+	fs.StringVar(&p.options.ParentTconst, "parent", "", "only titles belonging to this TV series ID")
+	fs.IntVar(&p.options.Season, "season", -1, "only episodes with this season number")
+	fs.BoolVar(&p.options.IncludeAdult, "include-adult", false, "include adult and unknown-adult titles")
+	fs.BoolVar(&p.options.IncludeAliases, "include-aliases", false, "search imported alternate titles")
+	fs.StringVar(&p.options.Region, "region", "", "alias region; requires --include-aliases")
+	fs.Int64Var(&p.options.MinVotes, "min-votes", 0, "minimum votes; requires imported ratings")
+	fs.Float64Var(&p.options.MinRating, "min-rating", 0, "minimum IMDb rating (0-10); requires imported ratings")
+	fs.StringVar(&p.options.Sort, "sort", "", "sort by votes, rating, year, or title")
+	fs.BoolVar(&p.options.Exact, "exact", false, "match complete titles instead of substrings")
+	fs.BoolVar(&p.update.Aliases, "aliases", false, "download and import alternate titles")
+	fs.BoolVar(&p.update.Ratings, "ratings", false, "download and import ratings")
+	fs.BoolVar(&p.update.DropAliases, "no-aliases", false, "remove aliases from the refreshed snapshot")
+	fs.BoolVar(&p.update.DropRatings, "no-ratings", false, "remove ratings from the refreshed snapshot")
+	fs.BoolVar(&p.update.Force, "force", false, "download even if the cached archive is unchanged")
+	fs.StringVar(&p.maxAge, "max-age", "", "fail if snapshot is older than this duration (e.g. 7d)")
+	if err := parseInterspersed(fs, expandShortFlags(fs, args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, writeErr := io.WriteString(out, commandHelp[command])
-			return writeErr
+			return nil, err
 		}
-		return usage(err)
+		return nil, usage(err)
 	}
-	allowedFlags := map[string]bool{"cache-dir": true, "json": true}
-	if command == "search" || command == "get" {
-		for _, name := range []string{"format", "fields", "no-header", "quiet", "q"} {
-			allowedFlags[name] = true
-		}
-	}
-	switch command {
-	case "search":
-		for _, name := range []string{
-			"type", "t", "year", "y", "genre", "limit", "n", "include-adult",
-			"include-aliases", "region", "parent", "season", "min-votes", "min-rating", "sort", "exact",
-		} {
-			allowedFlags[name] = true
-		}
-	case "update":
-		for _, name := range []string{"aliases", "ratings", "no-aliases", "no-ratings", "force"} {
-			allowedFlags[name] = true
-		}
-	case "status":
-		allowedFlags["max-age"] = true
-		allowedFlags["quiet"] = true
-		allowedFlags["q"] = true
-	}
+	allowed := allowedFlags(command)
 	var invalidFlag string
 	fs.Visit(func(f *flag.Flag) {
-		if !allowedFlags[f.Name] {
+		if !allowed[f.Name] {
 			invalidFlag = f.Name
 		}
 	})
 	if invalidFlag != "" {
-		return usage(fmt.Errorf("flag --%s is not valid for %s", invalidFlag, command))
+		return nil, usage(fmt.Errorf("flag --%s is not valid for %s", invalidFlag, command))
 	}
-	if *jsonOutput {
-		if *format != "table" && *format != "json" {
-			return usage(errors.New("--json cannot be combined with a non-JSON --format"))
+	if p.json {
+		if p.format != "table" && p.format != "json" {
+			return nil, usage(errors.New("--json cannot be combined with a non-JSON --format"))
 		}
-		*format = "json"
+		p.format = "json"
 	}
-	if !validFormat(*format) {
-		return usage(fmt.Errorf("unknown output format %q (choose table, tsv, csv, json, jsonl, or id)", *format))
+	if !validFormat(p.format) {
+		return nil, usage(fmt.Errorf("unknown output format %q (choose table, tsv, csv, json, jsonl, or id)", p.format))
 	}
-	if *fieldsArg != "" && len(parseFields(*fieldsArg)) == 0 {
-		return usage(errors.New("--fields must contain at least one field"))
+	p.fields = parseFields(*fieldsArg)
+	if *fieldsArg != "" && len(p.fields) == 0 {
+		return nil, usage(errors.New("--fields must contain at least one field"))
 	}
-	for _, field := range parseFields(*fieldsArg) {
+	for _, field := range p.fields {
 		if !validField(field) {
-			return usage(fmt.Errorf("unknown output field %q", field))
+			return nil, usage(fmt.Errorf("unknown output field %q", field))
 		}
 	}
 	yearSet := false
@@ -242,7 +300,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	maxAgeSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "min-rating" {
-			options.MinRatingSet = true
+			p.options.MinRatingSet = true
 		}
 		if f.Name == "year" || f.Name == "y" {
 			yearSet = true
@@ -254,207 +312,219 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 			maxAgeSet = true
 		}
 	})
-	options.Limit = limit
-	options.Types = types
-	options.Genres = genres
+	p.options.Limit = limit
+	p.options.Types = types
+	p.options.Genres = genres
 	if yearSet && *yearArg == "" {
-		return usage(errors.New("--year must not be empty"))
+		return nil, usage(errors.New("--year must not be empty"))
 	}
-	if maxAgeSet && *maxAge == "" {
-		return usage(errors.New("--max-age must not be empty"))
+	if maxAgeSet && p.maxAge == "" {
+		return nil, usage(errors.New("--max-age must not be empty"))
 	}
 	if limit < search.MinLimit || limit > search.MaxLimit {
-		return usage(errors.New("--limit must be between 1 and 1000"))
+		return nil, usage(errors.New("--limit must be between 1 and 1000"))
 	}
-	if options.MinVotes < 0 {
-		return usage(errors.New("--min-votes must be nonnegative"))
+	if p.options.MinVotes < 0 {
+		return nil, usage(errors.New("--min-votes must be nonnegative"))
 	}
-	if seasonSet && options.Season < 0 {
-		return usage(errors.New("--season must be nonnegative"))
+	if seasonSet && p.options.Season < 0 {
+		return nil, usage(errors.New("--season must be nonnegative"))
 	}
-	if math.IsNaN(options.MinRating) || math.IsInf(options.MinRating, 0) || options.MinRating < 0 || options.MinRating > 10 {
-		return usage(errors.New("--min-rating must be between 0 and 10"))
+	if math.IsNaN(p.options.MinRating) || math.IsInf(p.options.MinRating, 0) ||
+		p.options.MinRating < 0 || p.options.MinRating > 10 {
+		return nil, usage(errors.New("--min-rating must be between 0 and 10"))
 	}
-	if options.Region != "" && !options.IncludeAliases {
-		return usage(errors.New("--region requires --include-aliases"))
+	if p.options.Region != "" && !p.options.IncludeAliases {
+		return nil, usage(errors.New("--region requires --include-aliases"))
 	}
-	if options.Sort != "" && options.Sort != "votes" && options.Sort != "rating" &&
-		options.Sort != "year" && options.Sort != "title" {
-		return usage(errors.New("--sort must be votes, rating, year, or title"))
+	if p.options.Sort != "" && p.options.Sort != "votes" && p.options.Sort != "rating" &&
+		p.options.Sort != "year" && p.options.Sort != "title" {
+		return nil, usage(errors.New("--sort must be votes, rating, year, or title"))
 	}
 	if *yearArg != "" {
-		if err := parseYear(*yearArg, &options); err != nil {
-			return usage(err)
+		if err := parseYear(*yearArg, &p.options); err != nil {
+			return nil, usage(err)
 		}
 	}
-	if command == "search" {
-		if fs.NArg() > 1 || (fs.NArg() == 0 && options.ParentTconst == "") {
-			return usage(errors.New("search expects one query or --parent; quote multi-word queries or use - to read from stdin"))
+	return p, nil
+}
+
+func runUpdate(ctx context.Context, p *parsedCommand, out, stderr io.Writer) error {
+	if p.fs.NArg() != 0 {
+		return usage(errors.New("update does not accept positional arguments"))
+	}
+	status, err := dataset.NewUpdater(p.cache, stderr).Update(ctx, p.update)
+	if err != nil {
+		return err
+	}
+	return writeStatus(out, status, p.json)
+}
+
+func runVersion(p *parsedCommand, out io.Writer) error {
+	if p.fs.NArg() != 0 {
+		return usage(errors.New("version does not accept positional arguments"))
+	}
+	if p.json {
+		return writeJSON(out, struct {
+			Version string `json:"version"`
+		}{Version: version})
+	}
+	_, err := fmt.Fprintf(out, "imdb %s\n", version)
+	return err
+}
+
+func runStatus(ctx context.Context, p *parsedCommand, out io.Writer) error {
+	if p.fs.NArg() != 0 {
+		return usage(errors.New("status does not accept positional arguments"))
+	}
+	db, err := store.Open(ctx, p.cache)
+	if err != nil {
+		return err
+	}
+	status, readErr := store.ReadStatus(ctx, db)
+	closeErr := db.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return err
+	}
+	if p.maxAge != "" {
+		age, err := parseDuration(p.maxAge)
+		if err != nil {
+			return usage(fmt.Errorf("invalid --max-age: %w", err))
 		}
-		if fs.NArg() == 1 && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
-			return usage(errors.New("search query must not be empty"))
+		imported, err := time.Parse(time.RFC3339, status.ImportedAt)
+		if err != nil {
+			return fmt.Errorf("invalid snapshot import timestamp: %w", err)
 		}
-		if fs.NArg() == 0 && options.Exact {
-			return usage(errors.New("--exact requires a search query"))
+		if time.Since(imported) > age {
+			if !p.quiet {
+				if err := writeStatus(out, status, p.json); err != nil {
+					return err
+				}
+			}
+			return newExitError(1, false, fmt.Sprintf("snapshot is older than %s", p.maxAge))
 		}
 	}
+	if p.quiet {
+		return nil
+	}
+	return writeStatus(out, status, p.json)
+}
+
+func runSearch(ctx context.Context, p *parsedCommand, in io.Reader, out io.Writer) (retErr error) {
+	fs := p.fs
+	if fs.NArg() > 1 || (fs.NArg() == 0 && p.options.ParentTconst == "") {
+		return usage(errors.New("search expects one query or --parent; quote multi-word queries or use - to read from stdin"))
+	}
+	if fs.NArg() == 1 && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
+		return usage(errors.New("search query must not be empty"))
+	}
+	if fs.NArg() == 0 && p.options.Exact {
+		return usage(errors.New("--exact requires a search query"))
+	}
+	db, err := store.Open(ctx, p.cache)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, db.Close()) }()
+	batch := fs.Arg(0) == "-"
+	var results []search.Title
+	if batch {
+		queries, readErr := readLines(in)
+		if readErr != nil {
+			return readErr
+		}
+		for _, query := range queries {
+			found, searchErr := search.Search(ctx, db, withQuery(p.options, query))
+			if searchErr != nil {
+				return searchErr
+			}
+			for i := range found {
+				found[i].Query = query
+			}
+			results = append(results, found...)
+		}
+	} else {
+		p.options.Query = fs.Arg(0)
+		results, err = search.Search(ctx, db, p.options)
+		if err != nil {
+			return err
+		}
+	}
+	if len(results) == 0 {
+		if p.format == "json" && !p.quiet {
+			opts := renderOptions{format: p.format, fields: p.fields, noHeader: p.noHeader}
+			if err := writeResults(out, results, opts); err != nil {
+				return err
+			}
+		}
+		return newExitError(1, true, "no results")
+	}
+	if p.quiet {
+		return nil
+	}
+	return writeResults(out, results, renderOptions{format: p.format, fields: p.fields, noHeader: p.noHeader, batch: batch})
+}
+
+func runGet(ctx context.Context, p *parsedCommand, in io.Reader, out, stderr io.Writer) (retErr error) {
+	fs := p.fs
 	// get accepts either a single "-" (read IDs from stdin) or a list of
 	// IDs/URLs that must not contain "-".
-	if command == "get" && (fs.NArg() != 1 || fs.Arg(0) != "-") {
+	readStdin := fs.NArg() == 0 || (fs.NArg() == 1 && fs.Arg(0) == "-")
+	if !readStdin {
 		for _, arg := range fs.Args() {
 			if arg == "-" {
 				return usage(errors.New("use '-' as the only get argument when reading IDs from stdin"))
 			}
 		}
 	}
-	switch command {
-	case "update":
-		if fs.NArg() != 0 {
-			return usage(errors.New("update does not accept positional arguments"))
-		}
-		status, err := dataset.NewUpdater(cache, stderr).Update(ctx, update)
+	ids := make([]string, 0)
+	if readStdin {
+		var err error
+		ids, err = readLines(in)
 		if err != nil {
 			return err
 		}
-		return writeStatus(out, status, *jsonOutput)
-	case "version":
-		if fs.NArg() != 0 {
-			return usage(errors.New("version does not accept positional arguments"))
-		}
-		if *jsonOutput {
-			return writeJSON(out, struct {
-				Version string `json:"version"`
-			}{Version: version})
-		}
-		_, err := fmt.Fprintf(out, "imdb %s\n", version)
+	} else {
+		ids = append(ids, fs.Args()...)
+	}
+	db, err := store.Open(ctx, p.cache)
+	if err != nil {
 		return err
-	case "status":
-		if fs.NArg() != 0 {
-			return usage(errors.New("status does not accept positional arguments"))
+	}
+	defer func() { retErr = errors.Join(retErr, db.Close()) }()
+	results := make([]search.Title, 0, len(ids))
+	missing := 0
+	for _, rawID := range ids {
+		id, err := normalizeID(rawID)
+		if err != nil {
+			return usage(err)
 		}
-		db, err := store.Open(ctx, cache)
+		title, err := search.Get(ctx, db, id)
+		if errors.Is(err, search.ErrNotFound) {
+			if _, writeErr := fmt.Fprintf(stderr, "imdb: %s\n", err); writeErr != nil {
+				return fmt.Errorf("report missing title: %w", writeErr)
+			}
+			missing++
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		status, readErr := store.ReadStatus(ctx, db)
-		closeErr := db.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return err
-		}
-		if *maxAge != "" {
-			age, err := parseDuration(*maxAge)
-			if err != nil {
-				return usage(fmt.Errorf("invalid --max-age: %w", err))
-			}
-			imported, err := time.Parse(time.RFC3339, status.ImportedAt)
-			if err != nil {
-				return fmt.Errorf("invalid snapshot import timestamp: %w", err)
-			}
-			if time.Since(imported) > age {
-				if !*quiet {
-					if err := writeStatus(out, status, *jsonOutput); err != nil {
-						return err
-					}
-				}
-				return newExitError(1, false, fmt.Sprintf("snapshot is older than %s", *maxAge))
-			}
-		}
-		if *quiet {
-			return nil
-		}
-		return writeStatus(out, status, *jsonOutput)
-	case "search":
-		db, err := store.Open(ctx, cache)
-		if err != nil {
-			return err
-		}
-		defer func() { retErr = errors.Join(retErr, db.Close()) }()
-		var results []search.Title
-		if fs.Arg(0) == "-" {
-			queries, readErr := readLines(in)
-			if readErr != nil {
-				return readErr
-			}
-			for _, query := range queries {
-				found, searchErr := search.Search(ctx, db, withQuery(options, query))
-				if searchErr != nil {
-					return searchErr
-				}
-				for i := range found {
-					found[i].Query = query
-				}
-				results = append(results, found...)
-			}
+		results = append(results, title)
+	}
+	if len(results) > 0 && !p.quiet {
+		// A single direct lookup prints one JSON object instead of an array.
+		if p.format == "json" && len(results) == 1 && len(ids) == 1 && len(p.fields) == 0 {
+			err = writeJSON(out, results[0])
 		} else {
-			options.Query = fs.Arg(0)
-			results, err = search.Search(ctx, db, options)
+			err = writeResults(out, results, renderOptions{format: p.format, fields: p.fields, noHeader: p.noHeader})
 		}
 		if err != nil {
 			return err
 		}
-		if len(results) == 0 {
-			if *format == "json" && !*quiet {
-				if err := writeResults(out, results, *format, parseFields(*fieldsArg), *noHeader, false); err != nil {
-					return err
-				}
-			}
-			return newExitError(1, true, "no results")
-		}
-		if *quiet {
-			return nil
-		}
-		batch := fs.Arg(0) == "-"
-		return writeResults(out, results, *format, parseFields(*fieldsArg), *noHeader, batch)
-	case "get":
-		ids := make([]string, 0)
-		if fs.NArg() == 0 || fs.Arg(0) == "-" {
-			var err error
-			ids, err = readLines(in)
-			if err != nil {
-				return err
-			}
-		} else {
-			ids = append(ids, fs.Args()...)
-		}
-		db, err := store.Open(ctx, cache)
-		if err != nil {
-			return err
-		}
-		defer func() { retErr = errors.Join(retErr, db.Close()) }()
-		results := make([]search.Title, 0, len(ids))
-		missing := 0
-		for _, rawID := range ids {
-			id, err := normalizeID(rawID)
-			if err != nil {
-				return usage(err)
-			}
-			title, err := search.Get(ctx, db, id)
-			if errors.Is(err, search.ErrNotFound) {
-				if _, writeErr := fmt.Fprintf(stderr, "imdb: %s\n", err); writeErr != nil {
-					return fmt.Errorf("report missing title: %w", writeErr)
-				}
-				missing++
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			results = append(results, title)
-		}
-		if len(results) > 0 && !*quiet {
-			if *format == "json" && len(results) == 1 && len(ids) == 1 && *fieldsArg == "" {
-				err = writeJSON(out, results[0])
-			} else {
-				err = writeResults(out, results, *format, parseFields(*fieldsArg), *noHeader, false)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if missing > 0 || len(results) == 0 {
-			return newExitError(1, true, "one or more titles were not found")
-		}
-		return nil
+	}
+	if missing > 0 || len(results) == 0 {
+		return newExitError(1, true, "one or more titles were not found")
 	}
 	return nil
 }
@@ -711,11 +781,20 @@ func validFormat(format string) bool {
 	}
 }
 
-func writeResults(out io.Writer, titles []search.Title, format string, fields []string, noHeader, batch bool) error {
-	customFields := len(fields) > 0
-	if len(fields) == 0 {
+// renderOptions controls how writeResults renders titles.
+type renderOptions struct {
+	format   string
+	fields   []string // nil selects defaultFields
+	noHeader bool
+	batch    bool // prepend the query column for stdin batch searches
+}
+
+func writeResults(out io.Writer, titles []search.Title, opts renderOptions) error {
+	customFields := len(opts.fields) > 0
+	fields := opts.fields
+	if !customFields {
 		fields = append([]string(nil), defaultFields...)
-		if batch {
+		if opts.batch {
 			fields = append([]string{"query"}, fields...)
 		}
 	}
@@ -724,70 +803,83 @@ func writeResults(out io.Writer, titles []search.Title, format string, fields []
 			return fmt.Errorf("unknown output field %q", field)
 		}
 	}
-	if format == "id" {
+	if opts.format == "id" {
 		fields = []string{"id"}
 	}
-	if format == "json" && !customFields {
+	switch opts.format {
+	case "json":
+		if customFields {
+			return writeJSON(out, fieldRecords(titles, fields))
+		}
 		return writeJSON(out, titles)
+	case "jsonl":
+		if customFields {
+			return writeJSONLines(out, fieldRecords(titles, fields))
+		}
+		return writeJSONLines(out, titles)
+	case "csv":
+		return writeCSV(out, titles, fields, opts.noHeader)
+	case "table":
+		return writeTable(out, titles, fields, opts.noHeader)
+	default: // tsv and id
+		return writeTSV(out, titles, fields)
 	}
-	if format == "jsonl" && !customFields {
-		encoder := json.NewEncoder(out)
-		for _, title := range titles {
-			if err := encoder.Encode(title); err != nil {
-				return err
-			}
+}
+
+func fieldRecords(titles []search.Title, fields []string) []map[string]any {
+	records := make([]map[string]any, 0, len(titles))
+	for _, title := range titles {
+		record := make(map[string]any, len(fields))
+		for _, field := range fields {
+			record[field] = fieldValue(title, field)
 		}
-		return nil
+		records = append(records, record)
 	}
-	if format == "json" || format == "jsonl" {
-		records := make([]map[string]any, 0, len(titles))
-		for _, title := range titles {
-			record := make(map[string]any, len(fields))
-			for _, field := range fields {
-				record[field] = fieldValue(title, field)
-			}
-			records = append(records, record)
+	return records
+}
+
+func writeJSONLines[T any](out io.Writer, values []T) error {
+	encoder := json.NewEncoder(out)
+	for _, value := range values {
+		if err := encoder.Encode(value); err != nil {
+			return err
 		}
-		if format == "json" {
-			return writeJSON(out, records)
-		}
-		encoder := json.NewEncoder(out)
-		for _, record := range records {
-			if err := encoder.Encode(record); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
-	if format == "csv" {
-		writer := csv.NewWriter(out)
-		if !noHeader {
-			if err := writer.Write(fields); err != nil {
-				return err
-			}
+	return nil
+}
+
+func writeCSV(out io.Writer, titles []search.Title, fields []string, noHeader bool) error {
+	writer := csv.NewWriter(out)
+	if !noHeader {
+		if err := writer.Write(fields); err != nil {
+			return err
 		}
-		for _, title := range titles {
-			if err := writer.Write(fieldStrings(title, fields)); err != nil {
-				return err
-			}
-		}
-		writer.Flush()
-		return writer.Error()
 	}
-	if format == "table" {
-		writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-		if !noHeader {
-			if _, err := fmt.Fprintln(writer, strings.ToUpper(strings.Join(fields, "\t"))); err != nil {
-				return err
-			}
+	for _, title := range titles {
+		if err := writer.Write(fieldStrings(title, fields)); err != nil {
+			return err
 		}
-		for _, title := range titles {
-			if _, err := fmt.Fprintln(writer, strings.Join(fieldStrings(title, fields), "\t")); err != nil {
-				return err
-			}
-		}
-		return writer.Flush()
 	}
+	writer.Flush()
+	return writer.Error()
+}
+
+func writeTable(out io.Writer, titles []search.Title, fields []string, noHeader bool) error {
+	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if !noHeader {
+		if _, err := fmt.Fprintln(writer, strings.ToUpper(strings.Join(fields, "\t"))); err != nil {
+			return err
+		}
+	}
+	for _, title := range titles {
+		if _, err := fmt.Fprintln(writer, strings.Join(fieldStrings(title, fields), "\t")); err != nil {
+			return err
+		}
+	}
+	return writer.Flush()
+}
+
+func writeTSV(out io.Writer, titles []search.Title, fields []string) error {
 	for _, title := range titles {
 		if _, err := fmt.Fprintln(out, strings.Join(fieldStrings(title, fields), "\t")); err != nil {
 			return err
