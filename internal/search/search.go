@@ -146,117 +146,7 @@ func Search(ctx context.Context, db *sql.DB, caps store.Capabilities, o Options)
 		return nil, err
 	}
 	q := strings.ToLower(strings.TrimSpace(o.Query))
-	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
-	titleMatch := "instr(t.search_primary,?)>0 OR instr(t.search_original,?)>0"
-	aliasMatch := "instr(a.search_title,?)>0"
-	titleArgs := []any{q, q}
-	aliasArgs := []any{q}
-	if o.Exact {
-		titleMatch = "lower(t.search_primary)=? OR lower(t.search_original)=?"
-		aliasMatch = "lower(a.search_title)=?"
-	} else if utf8.RuneCountInString(q) >= ftsMinRunes {
-		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-		titleMatch = "t.rowid IN (SELECT rowid FROM title_fts WHERE title_fts MATCH ?)"
-		aliasMatch = "a.rowid IN (SELECT rowid FROM alias_fts WHERE alias_fts MATCH ?)"
-		titleArgs = []any{phrase}
-		aliasArgs = []any{phrase}
-	}
-	// Hits are ranked for default relevance ordering: 0 exact tconst,
-	// 1 exact primary title, 2 exact original title, 3 substring/FTS or
-	// episode listing, 4 alias match.
-	query := `WITH hits AS (`
-	var args []any
-	if q == "" {
-		query += `SELECT e.tconst,3 AS rank,NULL AS matched_alias FROM episodes e WHERE e.parent_tconst=?`
-		args = append(args, o.ParentTconst)
-	} else {
-		rank := `CASE WHEN t.tconst=? THEN 0 WHEN t.search_primary=? THEN 1
-			WHEN t.search_original=? THEN 2 ELSE 3 END`
-		if o.Exact {
-			rank = `CASE WHEN t.tconst=? THEN 0 WHEN lower(t.search_primary)=? THEN 1
-				WHEN lower(t.search_original)=? THEN 2 ELSE 3 END`
-		}
-		query += `SELECT t.tconst,` + rank + ` AS rank,NULL AS matched_alias
-			FROM titles t WHERE t.tconst=? OR (` + titleMatch + `)`
-		args = append(args, q, q, q, q)
-		args = append(args, titleArgs...)
-	}
-	if o.IncludeAliases && q != "" {
-		query += ` UNION ALL SELECT a.title_id,4,MIN(a.title) FROM aliases a WHERE (` + aliasMatch + `)`
-		args = append(args, aliasArgs...)
-		if o.Region != "" {
-			query += " AND a.region=?"
-			args = append(args, strings.ToUpper(o.Region))
-		}
-		query += " GROUP BY a.title_id"
-	}
-	query += `), matches AS (
-		SELECT tconst,MIN(rank) AS rank,MIN(matched_alias) AS matched_alias FROM hits GROUP BY tconst
-	) SELECT ` + titleProjection + episodeFields + `m.matched_alias FROM matches m
-	JOIN titles t ON t.tconst=m.tconst LEFT JOIN ratings r ON r.tconst=t.tconst` +
-		episodeJoin + ` WHERE 1=1`
-	if !o.IncludeAdult {
-		query += " AND t.is_adult=0"
-	}
-	types := o.Types
-	if len(types) > 0 {
-		query += " AND t.title_type IN (" + placeholders(len(types)) + ")"
-		for _, titleType := range types {
-			args = append(args, titleType)
-		}
-	}
-	if o.Year >= 0 {
-		query += " AND t.start_year=?"
-		args = append(args, o.Year)
-	}
-	if o.YearRange {
-		query += " AND t.start_year>=?"
-		args = append(args, o.YearFrom)
-		query += " AND t.start_year<=?"
-		args = append(args, o.YearTo)
-	}
-	genres := o.Genres
-	if len(genres) > 0 {
-		query += " AND (" + strings.Repeat("instr(','||lower(t.genres)||',',','||?||',')>0 OR ", len(genres)-1) +
-			"instr(','||lower(t.genres)||',',','||?||',')>0)"
-		for _, genre := range genres {
-			args = append(args, strings.ToLower(genre))
-		}
-	}
-	if o.Region != "" {
-		query += " AND EXISTS(SELECT 1 FROM aliases a WHERE a.title_id=t.tconst AND a.region=?)"
-		args = append(args, strings.ToUpper(o.Region))
-	}
-	if o.ParentTconst != "" {
-		query += " AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.parent_tconst=?)"
-		args = append(args, o.ParentTconst)
-	}
-	if o.Season >= 0 {
-		query += " AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.season_number=?)"
-		args = append(args, o.Season)
-	}
-	if o.MinVotes > 0 {
-		query += " AND r.num_votes>=?"
-		args = append(args, o.MinVotes)
-	}
-	if o.MinRatingSet {
-		query += " AND r.average_rating>=?"
-		args = append(args, o.MinRating)
-	}
-	switch o.Sort {
-	case "votes":
-		query += " ORDER BY r.num_votes IS NULL,r.num_votes DESC,t.search_primary,t.tconst"
-	case "rating":
-		query += " ORDER BY r.average_rating IS NULL,r.average_rating DESC,t.search_primary,t.tconst"
-	case "year":
-		query += " ORDER BY t.start_year IS NULL,t.start_year DESC,t.search_primary,t.tconst"
-	case "title":
-		query += " ORDER BY t.search_primary,t.tconst"
-	default:
-		query += " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst"
-	}
-	query += " LIMIT ?"
-	args = append(args, o.Limit)
+	query, args := buildQuery(q, o, caps)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search snapshot: %w", err)
@@ -274,17 +164,169 @@ func Search(ctx context.Context, db *sql.DB, caps store.Capabilities, o Options)
 	return results, rows.Err()
 }
 
+// matchExprs returns the predicates and bind arguments that match the
+// normalized query q against titles and aliases. Three strategies exist:
+// --exact compares whole lowercased strings, queries of at least
+// ftsMinRunes runes use the trigram FTS indexes, and anything shorter
+// falls back to instr() substring scans.
+func matchExprs(q string, exact bool) (titleMatch string, titleArgs []any, aliasMatch string, aliasArgs []any) {
+	switch {
+	case exact:
+		return "lower(t.search_primary)=? OR lower(t.search_original)=?", []any{q, q},
+			"lower(a.search_title)=?", []any{q}
+	case utf8.RuneCountInString(q) >= ftsMinRunes:
+		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		return "t.rowid IN (SELECT rowid FROM title_fts WHERE title_fts MATCH ?)", []any{phrase},
+			"a.rowid IN (SELECT rowid FROM alias_fts WHERE alias_fts MATCH ?)", []any{phrase}
+	default:
+		return "instr(t.search_primary,?)>0 OR instr(t.search_original,?)>0", []any{q, q},
+			"instr(a.search_title,?)>0", []any{q}
+	}
+}
+
+// buildHits returns the body of the hits CTE: candidate title IDs with a
+// relevance rank and the matching alias title, if any. Ranks drive the
+// default ordering: 0 exact tconst, 1 exact primary title, 2 exact
+// original title, 3 substring/FTS match or episode listing, 4 alias match.
+func buildHits(q string, o Options) (string, []any) {
+	var query string
+	var args []any
+	if q == "" {
+		// --parent without a query lists every episode of the series.
+		query = `SELECT e.tconst,3 AS rank,NULL AS matched_alias FROM episodes e WHERE e.parent_tconst=?`
+		args = append(args, o.ParentTconst)
+	} else {
+		titleMatch, titleArgs, aliasMatch, aliasArgs := matchExprs(q, o.Exact)
+		rank := `CASE WHEN t.tconst=? THEN 0 WHEN t.search_primary=? THEN 1
+			WHEN t.search_original=? THEN 2 ELSE 3 END`
+		if o.Exact {
+			rank = `CASE WHEN t.tconst=? THEN 0 WHEN lower(t.search_primary)=? THEN 1
+				WHEN lower(t.search_original)=? THEN 2 ELSE 3 END`
+		}
+		query = `SELECT t.tconst,` + rank + ` AS rank,NULL AS matched_alias
+			FROM titles t WHERE t.tconst=? OR (` + titleMatch + `)`
+		args = append(args, q, q, q, q)
+		args = append(args, titleArgs...)
+		if o.IncludeAliases {
+			query += ` UNION ALL SELECT a.title_id,4,MIN(a.title) FROM aliases a WHERE (` + aliasMatch + `)`
+			args = append(args, aliasArgs...)
+			if o.Region != "" {
+				query += " AND a.region=?"
+				args = append(args, strings.ToUpper(o.Region))
+			}
+			query += " GROUP BY a.title_id"
+		}
+	}
+	return query, args
+}
+
+// buildFilters returns the WHERE clauses derived from the option filters,
+// each prefixed with " AND ", plus their bind arguments.
+func buildFilters(o Options) (string, []any) {
+	var query strings.Builder
+	var args []any
+	if !o.IncludeAdult {
+		query.WriteString(" AND t.is_adult=0")
+	}
+	if len(o.Types) > 0 {
+		query.WriteString(" AND t.title_type IN (" + placeholders(len(o.Types)) + ")")
+		for _, titleType := range o.Types {
+			args = append(args, titleType)
+		}
+	}
+	if o.Year >= 0 {
+		query.WriteString(" AND t.start_year=?")
+		args = append(args, o.Year)
+	}
+	if o.YearRange {
+		query.WriteString(" AND t.start_year>=? AND t.start_year<=?")
+		args = append(args, o.YearFrom, o.YearTo)
+	}
+	if len(o.Genres) > 0 {
+		// Genres are stored comma-separated; wrap both sides in commas so
+		// each requested genre matches whole entries only.
+		query.WriteString(" AND (" + strings.Repeat("instr(','||lower(t.genres)||',',','||?||',')>0 OR ", len(o.Genres)-1) +
+			"instr(','||lower(t.genres)||',',','||?||',')>0)")
+		for _, genre := range o.Genres {
+			args = append(args, strings.ToLower(genre))
+		}
+	}
+	if o.Region != "" {
+		query.WriteString(" AND EXISTS(SELECT 1 FROM aliases a WHERE a.title_id=t.tconst AND a.region=?)")
+		args = append(args, strings.ToUpper(o.Region))
+	}
+	if o.ParentTconst != "" {
+		query.WriteString(" AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.parent_tconst=?)")
+		args = append(args, o.ParentTconst)
+	}
+	if o.Season >= 0 {
+		query.WriteString(" AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.season_number=?)")
+		args = append(args, o.Season)
+	}
+	if o.MinVotes > 0 {
+		query.WriteString(" AND r.num_votes>=?")
+		args = append(args, o.MinVotes)
+	}
+	if o.MinRatingSet {
+		query.WriteString(" AND r.average_rating>=?")
+		args = append(args, o.MinRating)
+	}
+	return query.String(), args
+}
+
+// orderClause maps --sort to a deterministic ORDER BY; ties always break
+// on primary title then tconst. The default orders by relevance rank.
+func orderClause(sort string) string {
+	switch sort {
+	case "votes":
+		return " ORDER BY r.num_votes IS NULL,r.num_votes DESC,t.search_primary,t.tconst"
+	case "rating":
+		return " ORDER BY r.average_rating IS NULL,r.average_rating DESC,t.search_primary,t.tconst"
+	case "year":
+		return " ORDER BY t.start_year IS NULL,t.start_year DESC,t.search_primary,t.tconst"
+	case "title":
+		return " ORDER BY t.search_primary,t.tconst"
+	default:
+		return " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst"
+	}
+}
+
+// buildQuery assembles the full search statement: a hits CTE of ranked
+// candidates, deduplicated per title in matches, projected and filtered
+// against titles/ratings/episodes, ordered, and limited.
+func buildQuery(q string, o Options, caps store.Capabilities) (string, []any) {
+	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
+	hits, args := buildHits(q, o)
+	query := `WITH hits AS (` + hits + `), matches AS (
+		SELECT tconst,MIN(rank) AS rank,MIN(matched_alias) AS matched_alias FROM hits GROUP BY tconst
+	) SELECT ` + titleProjection + episodeFields + `m.matched_alias FROM matches m
+	JOIN titles t ON t.tconst=m.tconst LEFT JOIN ratings r ON r.tconst=t.tconst` +
+		episodeJoin + ` WHERE 1=1`
+	filters, filterArgs := buildFilters(o)
+	query += filters
+	args = append(args, filterArgs...)
+	query += orderClause(o.Sort) + " LIMIT ?"
+	args = append(args, o.Limit)
+	return query, args
+}
+
 func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// buildGetQuery assembles the single-title lookup from fixed projection
+// fragments; the title ID is bound as the only parameter.
+func buildGetQuery(caps store.Capabilities) string {
+	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
+	return "SELECT " + titleProjection + episodeFields + `NULL FROM titles t
+		LEFT JOIN ratings r ON r.tconst=t.tconst` + episodeJoin + ` WHERE t.tconst=?`
 }
 
 func Get(ctx context.Context, db *sql.DB, caps store.Capabilities, id string) (Title, error) {
 	if !imdbid.Valid(id) {
 		return Title{}, fmt.Errorf("invalid IMDb title ID %q (expected tt followed by digits)", id)
 	}
-	episodeFields, episodeJoin := episodeProjection(caps.Episodes)
-	row := db.QueryRowContext(ctx, "SELECT "+titleProjection+episodeFields+`NULL FROM titles t
-		LEFT JOIN ratings r ON r.tconst=t.tconst`+episodeJoin+` WHERE t.tconst=?`, id)
+	row := db.QueryRowContext(ctx, buildGetQuery(caps), id)
 	title, err := scan(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Title{}, fmt.Errorf("%w: %s in local snapshot", ErrNotFound, id)
