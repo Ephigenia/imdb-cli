@@ -60,7 +60,7 @@ func IsSilent(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.Silent
 }
 
-func exit(code int, silent bool, message string) error {
+func newExitError(code int, silent bool, message string) error {
 	return &ExitError{Code: code, Err: errors.New(message), Silent: silent}
 }
 
@@ -263,7 +263,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	if maxAgeSet && *maxAge == "" {
 		return usage(errors.New("--max-age must not be empty"))
 	}
-	if limit < 1 || limit > 1000 {
+	if limit < search.MinLimit || limit > search.MaxLimit {
 		return usage(errors.New("--limit must be between 1 and 1000"))
 	}
 	if options.MinVotes < 0 {
@@ -298,9 +298,11 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 			return usage(errors.New("--exact requires a search query"))
 		}
 	}
-	if command == "get" && fs.NArg() > 0 && (fs.NArg() != 1 || fs.Arg(0) != "-") {
-		for i := 0; i < fs.NArg(); i++ {
-			if fs.Arg(i) == "-" {
+	// get accepts either a single "-" (read IDs from stdin) or a list of
+	// IDs/URLs that must not contain "-".
+	if command == "get" && (fs.NArg() != 1 || fs.Arg(0) != "-") {
+		for _, arg := range fs.Args() {
+			if arg == "-" {
 				return usage(errors.New("use '-' as the only get argument when reading IDs from stdin"))
 			}
 		}
@@ -354,7 +356,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 						return err
 					}
 				}
-				return exit(1, false, fmt.Sprintf("snapshot is older than %s", *maxAge))
+				return newExitError(1, false, fmt.Sprintf("snapshot is older than %s", *maxAge))
 			}
 		}
 		if *quiet {
@@ -396,7 +398,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 					return err
 				}
 			}
-			return exit(1, true, "no results")
+			return newExitError(1, true, "no results")
 		}
 		if *quiet {
 			return nil
@@ -450,7 +452,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 			}
 		}
 		if missing > 0 || len(results) == 0 {
-			return exit(1, true, "one or more titles were not found")
+			return newExitError(1, true, "one or more titles were not found")
 		}
 		return nil
 	}
@@ -592,9 +594,12 @@ func parseDuration(value string) (time.Duration, error) {
 	return duration, nil
 }
 
+// maxStdinLineBytes caps a single stdin query or ID line.
+const maxStdinLineBytes = 1 << 20
+
 func readLines(in io.Reader) ([]string, error) {
 	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	scanner.Buffer(make([]byte, 4096), maxStdinLineBytes)
 	var lines []string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -766,9 +771,9 @@ func fieldValue(title search.Title, field string) any {
 		if title.StartYear == nil {
 			return nil
 		}
-		year := number(title.StartYear)
+		year := formatInt64Ptr(title.StartYear)
 		if title.EndYear != nil {
-			year += "-" + number(title.EndYear)
+			year += "-" + formatInt64Ptr(title.EndYear)
 		}
 		if year == "-" {
 			return nil
@@ -811,9 +816,9 @@ func fieldStrings(title search.Title, fields []string) []string {
 		case nil:
 			values[i] = "-"
 		case string:
-			values[i] = display(v)
+			values[i] = stripControlChars(v)
 		case []string:
-			values[i] = display(strings.Join(v, ","))
+			values[i] = stripControlChars(strings.Join(v, ","))
 		case *bool:
 			if v != nil {
 				values[i] = strconv.FormatBool(*v)
@@ -821,7 +826,7 @@ func fieldStrings(title search.Title, fields []string) []string {
 				values[i] = "-"
 			}
 		case *int64:
-			values[i] = number(v)
+			values[i] = formatInt64Ptr(v)
 		case *float64:
 			if v != nil {
 				values[i] = strconv.FormatFloat(*v, 'f', 1, 64)
@@ -830,7 +835,7 @@ func fieldStrings(title search.Title, fields []string) []string {
 			}
 		case *string:
 			if v != nil {
-				values[i] = display(*v)
+				values[i] = stripControlChars(*v)
 			} else {
 				values[i] = "-"
 			}
@@ -912,14 +917,14 @@ complete -c imdb -l max-age -r
 	return err
 }
 
-func number(n *int64) string {
+func formatInt64Ptr(n *int64) string {
 	if n == nil {
 		return "-"
 	}
 	return strconv.FormatInt(*n, 10)
 }
 
-func display(s string) string {
+func stripControlChars(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '

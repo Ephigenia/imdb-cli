@@ -82,7 +82,7 @@ func Open(ctx context.Context, cache string) (*sql.DB, error) {
 	if err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return nil, errors.Join(fmt.Errorf("open local snapshot (run imdb update first): %w", err), db.Close())
 	}
-	if version != 1 && version != 2 {
+	if version != 2 {
 		return nil, errors.Join(fmt.Errorf("unsupported snapshot schema %d; run imdb update", version), db.Close())
 	}
 	return db, nil

@@ -46,6 +46,15 @@ func ValidID(id string) bool {
 	return true
 }
 
+const (
+	// maxTSVLineBytes caps a single dataset TSV line.
+	maxTSVLineBytes = 8 * 1024 * 1024
+	// commitEveryRows bounds transaction size during imports.
+	commitEveryRows = 10_000
+	// progressEveryRows is how often import progress is reported.
+	progressEveryRows = 100_000
+)
+
 // IMDb TSV uses literal quotes, not CSV quoting or multiline records.
 func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writer) (stats store.Dataset, err error) {
 	stats.Name = name
@@ -64,7 +73,7 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 	}
 	defer func() { err = errors.Join(err, zr.Close()) }()
 	scanner := bufio.NewScanner(zr)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), maxTSVLineBytes)
 	if !scanner.Scan() {
 		if scanner.Err() != nil {
 			return stats, scanner.Err()
@@ -143,7 +152,7 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 		if n == 0 {
 			stats.Skipped++
 		}
-		if stats.Rows > 0 && stats.Rows%10000 == 0 && n > 0 {
+		if stats.Rows > 0 && stats.Rows%commitEveryRows == 0 && n > 0 {
 			if err := stmt.Close(); err != nil {
 				return stats, err
 			}
@@ -152,7 +161,7 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 				return stats, err
 			}
 			tx = nil
-			if stats.Rows%100000 == 0 {
+			if stats.Rows%progressEveryRows == 0 {
 				if _, err := fmt.Fprintf(progress, "%s: %d rows imported\n", name, stats.Rows); err != nil {
 					return stats, fmt.Errorf("report import progress: %w", err)
 				}

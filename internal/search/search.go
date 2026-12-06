@@ -15,15 +15,22 @@ import (
 
 var ErrNotFound = errors.New("title not found")
 
+const (
+	// MinLimit and MaxLimit bound the --limit flag and Options.Limit.
+	MinLimit = 1
+	MaxLimit = 1000
+	// ftsMinRunes is the shortest query routed through the trigram FTS
+	// index; shorter queries fall back to instr() substring scans.
+	ftsMinRunes = 3
+)
+
 type Options struct {
 	Query          string
-	Type           string
 	Types          []string
 	Year           int
 	YearFrom       int
 	YearTo         int
 	YearRange      bool
-	Genre          string
 	Genres         []string
 	Region         string
 	ParentTconst   string
@@ -75,7 +82,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	if q == "" && o.Exact {
 		return nil, errors.New("--exact requires a search query")
 	}
-	if o.Limit < 1 || o.Limit > 1000 {
+	if o.Limit < MinLimit || o.Limit > MaxLimit {
 		return nil, errors.New("--limit must be between 1 and 1000")
 	}
 	if o.Year < -1 || o.Season < -1 || o.YearFrom < 0 || o.YearTo < 0 || o.MinVotes < 0 ||
@@ -123,13 +130,16 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	if o.Exact {
 		titleMatch = "lower(t.search_primary)=? OR lower(t.search_original)=?"
 		aliasMatch = "lower(a.search_title)=?"
-	} else if utf8.RuneCountInString(q) >= 3 {
+	} else if utf8.RuneCountInString(q) >= ftsMinRunes {
 		phrase := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
 		titleMatch = "t.rowid IN (SELECT rowid FROM title_fts WHERE title_fts MATCH ?)"
 		aliasMatch = "a.rowid IN (SELECT rowid FROM alias_fts WHERE alias_fts MATCH ?)"
 		titleArgs = []any{phrase}
 		aliasArgs = []any{phrase}
 	}
+	// Hits are ranked for default relevance ordering: 0 exact tconst,
+	// 1 exact primary title, 2 exact original title, 3 substring/FTS or
+	// episode listing, 4 alias match.
 	query := `WITH hits AS (`
 	var args []any
 	if q == "" {
@@ -164,10 +174,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	if !o.IncludeAdult {
 		query += " AND t.is_adult=0"
 	}
-	types := append([]string(nil), o.Types...)
-	if o.Type != "" {
-		types = append(types, o.Type)
-	}
+	types := o.Types
 	if len(types) > 0 {
 		query += " AND t.title_type IN (" + placeholders(len(types)) + ")"
 		for _, titleType := range types {
@@ -184,10 +191,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 		query += " AND t.start_year<=?"
 		args = append(args, o.YearTo)
 	}
-	genres := append([]string(nil), o.Genres...)
-	if o.Genre != "" {
-		genres = append(genres, o.Genre)
-	}
+	genres := o.Genres
 	if len(genres) > 0 {
 		query += " AND (" + strings.Repeat("instr(','||lower(t.genres)||',',','||?||',')>0 OR ", len(genres)-1) +
 			"instr(','||lower(t.genres)||',',','||?||',')>0)"
