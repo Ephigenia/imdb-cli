@@ -53,7 +53,13 @@ CREATE TABLE ratings (
 	average_rating REAL,
 	num_votes INTEGER
 );
-PRAGMA user_version = 1;
+CREATE TABLE episodes (
+	tconst TEXT PRIMARY KEY REFERENCES titles(tconst),
+	parent_tconst TEXT NOT NULL REFERENCES titles(tconst),
+	season_number INTEGER,
+	episode_number INTEGER
+);
+PRAGMA user_version = 2;
 `
 
 func Create(ctx context.Context, path string) (*sql.DB, error) {
@@ -76,7 +82,7 @@ func Open(ctx context.Context, cache string) (*sql.DB, error) {
 	if err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return nil, errors.Join(fmt.Errorf("open local snapshot (run imdb update first): %w", err), db.Close())
 	}
-	if version != 1 {
+	if version != 1 && version != 2 {
 		return nil, errors.Join(fmt.Errorf("unsupported snapshot schema %d; run imdb update", version), db.Close())
 	}
 	return db, nil
@@ -108,6 +114,7 @@ func Finish(ctx context.Context, db *sql.DB, status Status) error {
 CREATE INDEX titles_year ON titles(start_year);
 CREATE INDEX titles_type ON titles(title_type);
 CREATE INDEX aliases_title_region ON aliases(title_id, region);
+CREATE INDEX episodes_parent ON episodes(parent_tconst);
 CREATE VIRTUAL TABLE title_fts USING fts5(
 	search_primary, search_original, content='titles', content_rowid='rowid',
 	tokenize='trigram case_sensitive 1'

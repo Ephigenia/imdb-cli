@@ -39,6 +39,8 @@ put `imdb` (or `imdb.exe`) on your PATH. Verify downloads against the release's
 imdb version
 imdb update --aliases --ratings
 imdb search "the matrix" --type movie --year 1990..2000 --limit 10
+imdb search --parent tt0944947 --limit 1000
+imdb search "episode title" --parent tt0944947
 imdb search "amélie" --region FR --include-aliases
 imdb search "matrix" --genre Sci-Fi --min-rating 7.5 --format json
 imdb search "matrix" --include-adult
@@ -48,17 +50,22 @@ imdb status --max-age 7d
 imdb --cache-dir /path/to/cache search "spirited away"
 ```
 
-`--cache-dir` and `--json` are accepted on every command. `IMDB_CACHE_DIR` sets
-the default cache location and is overridden by `--cache-dir`. Options can
-precede or follow a search query; quote multi-word queries. Use `--` before a
-query beginning with a hyphen. `--help` shows the commands and options.
+`--cache-dir` and `--json` are accepted on every command except `completion`.
+`IMDB_CACHE_DIR` sets the default cache location and is overridden by
+`--cache-dir`. Options can precede or follow a search query; quote multi-word
+queries. Use `--` before a query beginning with a hyphen. Use `imdb --help` for
+the command list and `imdb COMMAND --help` or `imdb help COMMAND` for
+command-specific details.
 
-- `update` always imports basics. `--aliases` adds alternate/localized titles and
-  `--ratings` adds ratings and vote counts. If the current snapshot already has
-  either optional dataset, updates retain and refresh it by default. Use
-  `--no-aliases` or `--no-ratings` to drop an optional dataset explicitly.
-  Updates still replace the full snapshot atomically.
+- `update` always imports basics and episode-to-series relationships.
+  `--aliases` adds alternate/localized titles and `--ratings` adds ratings and
+  vote counts. If the current snapshot already has either optional dataset,
+  updates retain and refresh it by default. Use `--no-aliases` or `--no-ratings`
+  to drop an optional dataset explicitly. Updates still replace the full snapshot
+  atomically.
 - `search` searches primary and original titles and supports exact IMDb IDs.
+  Omit the query with `--parent` to list episodes for a series, subject to the
+  usual result limit and adult-title filter. `--exact` requires a query.
   `--include-aliases` also searches imported aliases and deduplicates results by
   title ID, returning a deterministic matched alias. `--region` requires
   `--include-aliases`: matching aliases must have that region; primary/original
@@ -66,6 +73,8 @@ query beginning with a hyphen. `--help` shows the commands and options.
 - `--year` accepts one start year or an inclusive range such as `1990..1999`.
   Repeat or comma-separate `--type` values. Repeat `--genre` to match any of the
   requested genres. `--min-rating` and `--min-votes` require imported ratings.
+  `--parent` filters to episodes belonging to the specified TV series IMDb
+  ID, for example `--parent tt0944947`.
   `--exact` matches a complete primary/original title (or alias when enabled),
   rather than a substring. `--sort` accepts `votes`, `rating`, `year`, or `title`.
   Short forms include `-n` for `--limit`, `-t` for `--type`, and `-y` for
@@ -86,17 +95,18 @@ query beginning with a hyphen. `--help` shows the commands and options.
   other title substrings, then alias-only matches. Ties sort by start year
   descending, title, and ID; `--sort` replaces this order. `--limit` defaults to
   20 for search (1 for random) and accepts 1–1000.
-- Human output includes ID, title, year/range, type, genres, rating, votes, matched
-  alias, and URL. Missing ratings/votes/years display as `-`. JSON searches return
-  arrays (including `[]` for no matches); a single-ID JSON `get` returns one
-  object, while multi-ID `get` returns an array. JSON retains explicit `null`
-  values for missing numeric fields and matched alias. Errors go to stderr with
-  a nonzero exit code.
+- Human output includes ID, title, year/range, season and episode numbers (for
+  episodes), type, genres, rating, votes, matched alias, and URL. Missing values
+  display as `-`. JSON searches return arrays (including `[]` for no matches); a
+  single-ID JSON `get` returns one object, while multi-ID `get` returns an array.
+  JSON retains explicit `null` values for missing numeric fields and matched
+  alias. Errors go to stderr with a nonzero exit code.
 - `--format` accepts `table` (default), `tsv`, `csv`, `json`, `jsonl`, and `id`.
   `--json` is shorthand for `--format json`. Use
   `--fields id,title,year,rating` to select and order output columns; fields
   include `query`, `id`, `title`, `original_title`, `year`, `type`, `is_adult`,
-  `start_year`, `end_year`, `runtime_minutes`, `genres`, `rating`, `votes`,
+  `start_year`, `end_year`, `runtime_minutes`, `season_number`, `episode_number`,
+  `genres`, `rating`, `votes`,
   `matched_alias`, and `url`. `--no-header` omits table/TSV/CSV headers.
   `--quiet` (or `-q`) suppresses output while retaining the result exit status.
 - `search -` reads one query per nonempty stdin line and combines the results.
@@ -133,8 +143,9 @@ Imports stream one TSV row at a time through gzip and use batched transactions.
 Headers are mapped by name; extra columns are ignored, missing or duplicate
 required headers and incorrect row widths abort the update. IMDb TSV quotes are
 preserved literally, not interpreted as CSV quoting. `\N` maps to missing values.
-Invalid numeric/UTF-8 rows and aliases/ratings without a matching basic title
-are skipped and counted on stderr and in status. An empty basics import fails.
+Invalid numeric/UTF-8 rows and aliases/ratings/episode relationships without a
+matching basic title are skipped and counted on stderr and in status. An empty
+basics import fails.
 
 Downloads use temporary files, HTTP status/length checks, timeouts, a user agent,
 and conditional requests when ETag/Last-Modified validators are available.

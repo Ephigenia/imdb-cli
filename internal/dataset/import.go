@@ -21,6 +21,7 @@ var required = map[string][]string{
 	"title.basics":  {"tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"},
 	"title.akas":    {"titleId", "title", "region", "language"},
 	"title.ratings": {"tconst", "averageRating", "numVotes"},
+	"title.episode": {"tconst", "parentTconst", "seasonNumber", "episodeNumber"},
 }
 
 var inserts = map[string]string{
@@ -28,6 +29,9 @@ var inserts = map[string]string{
 	"title.akas": `INSERT INTO aliases(title_id,title,region,language,search_title)
 		SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
 	"title.ratings": `INSERT INTO ratings SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
+	"title.episode": `INSERT INTO episodes(tconst,parent_tconst,season_number,episode_number)
+		SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)
+		AND EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
 }
 
 func ValidID(id string) bool {
@@ -201,6 +205,11 @@ func values(name string, get func(string) string) ([]any, bool) {
 			rating = &n
 		}
 		return []any{id, rating, votes, id}, valid && ValidID(id)
+	case "title.episode":
+		id, parent := get("tconst"), get("parentTconst")
+		season, a := integer(get("seasonNumber"))
+		episode, b := integer(get("episodeNumber"))
+		return []any{id, parent, season, episode, id, parent}, a && b && ValidID(id) && ValidID(parent)
 	}
 	return nil, false
 }

@@ -35,6 +35,7 @@ x	100%_Real	tt1000004	movie	100%_Real	0	2020	\N	90	Drama
 x	The Matrix Secret	tt1000005	movie	The Matrix Secret	1	2024	\N	90	Drama
 x	Matrix Unknown	tt1000006	novelType	Matrix Unknown	\N	\N	\N	\N	\N
 x	Series Name	tt1000007	tvSeries	Series Name	0	2000	2005	30	Comedy
+x	Pilot Episode	tt2000001	tvEpisode	Pilot Episode	0	2001	\N	30	Comedy
 x	Broken numeric	tt1000008	movie	Broken numeric	0	not-a-year	\N	90	Drama
 x	Broken adult	tt1000009	movie	Broken adult	2	2000	\N	90	Drama
 x	Broken ID	wrong	movie	Broken ID	0	2000	\N	90	Drama
@@ -58,6 +59,11 @@ const ratings = `numVotes	tconst	averageRating
 100	tt1000001	NaN
 -1	tt1000002	5.0
 20	tt9999999	5.0
+`
+
+const episodes = `tconst	parentTconst	seasonNumber	episodeNumber
+tt2000001	tt1000007	1	1
+tt9999998	tt1000007	1	2
 `
 
 func compressed(t testing.TB, data string) []byte {
@@ -87,9 +93,15 @@ func fixtureSnapshot(t *testing.T, includeOptional bool) string {
 			t.Error(err)
 		}
 	}()
-	datasets := []struct{ name, data string }{{"title.basics", basics}}
+	datasets := []struct{ name, data string }{
+		{"title.basics", basics},
+		{"title.episode", episodes},
+	}
 	if includeOptional {
-		datasets = append(datasets, struct{ name, data string }{"title.akas", aliases}, struct{ name, data string }{"title.ratings", ratings})
+		datasets = append(datasets,
+			struct{ name, data string }{"title.akas", aliases},
+			struct{ name, data string }{"title.ratings", ratings},
+		)
 	}
 	status := store.Status{ImportedAt: "2026-01-02T03:04:05Z"}
 	for _, d := range datasets {
@@ -116,6 +128,40 @@ func run(t *testing.T, cache string, args ...string) (string, string, error) {
 	return out.String(), stderr.String(), err
 }
 
+func TestCommandHelp(t *testing.T) {
+	cache := t.TempDir()
+	for _, args := range [][]string{nil, {"--help"}, {"help"}} {
+		out, stderr, err := run(t, cache, args...)
+		if err != nil || stderr != "" || !strings.Contains(out, "imdb COMMAND --help") ||
+			strings.Contains(out, "Examples:") {
+			t.Fatalf("main help %v: %q, stderr %q, err %v", args, out, stderr, err)
+		}
+	}
+	for _, command := range []string{"search", "update", "random", "get", "status", "version", "completion"} {
+		t.Run(command, func(t *testing.T) {
+			for _, args := range [][]string{{command, "--help"}, {command, "-h"}, {"help", command}} {
+				out, stderr, err := run(t, cache, args...)
+				if err != nil || stderr != "" || !strings.Contains(out, "Usage: imdb "+command) ||
+					!strings.Contains(out, "Examples:") || strings.Contains(out, "Commands:\n") {
+					t.Fatalf("help %v: %q, stderr %q, err %v", args, out, stderr, err)
+				}
+			}
+		})
+	}
+	for _, args := range [][]string{{"search", "query", "--help"}, {"completion", "bash", "--help"}} {
+		out, _, err := run(t, cache, args...)
+		if err != nil || !strings.Contains(out, "Usage: imdb "+args[0]) {
+			t.Fatalf("interspersed help %v: %q, %v", args, out, err)
+		}
+	}
+	if _, _, err := run(t, cache, "help", "unknown"); err == nil {
+		t.Fatal("help for an unknown command must fail")
+	}
+	if _, err := os.Stat(filepath.Join(cache, store.Filename)); !os.IsNotExist(err) {
+		t.Fatalf("help must not create a snapshot: %v", err)
+	}
+}
+
 func TestSearchAndGet(t *testing.T) {
 	cache := fixtureSnapshot(t, true)
 	tests := []struct {
@@ -128,6 +174,13 @@ func TestSearchAndGet(t *testing.T) {
 		{"exact ID", []string{"tt0133093"}, []string{"tt0133093"}},
 		{"rank before year", []string{"the matrix"}, []string{"tt0133093", "tt0234215"}},
 		{"type year genre limit", []string{"matrix", "--year", "1999", "--type", "movie", "--genre", "sci-fi", "--limit", "1"}, []string{"tt0133093"}},
+		{"episode parent", []string{"Pilot", "--parent", "tt1000007"}, []string{"tt2000001"}},
+		{"parent excludes other titles", []string{"Pilot", "--parent", "tt0133093"}, []string{}},
+		{"parent without query", []string{"--parent", "tt1000007"}, []string{"tt2000001"}},
+		{"parent without query with filters", []string{"--parent", "tt1000007", "--type", "tvEpisode", "--year", "2001", "--sort", "title"}, []string{"tt2000001"}},
+		{"parent without query with aliases", []string{"--parent", "tt1000007", "--include-aliases"}, []string{"tt2000001"}},
+		{"parent without query excluded by filter", []string{"--parent", "tt1000007", "--type", "movie"}, []string{}},
+		{"parent without matching episodes", []string{"--parent", "tt0133093"}, []string{}},
 		{"aliases deduplicated", []string{"chihiro", "--include-aliases", "--region", "fr"}, []string{"tt0245429"}},
 		{"alias region excluded", []string{"reloaded", "--include-aliases", "--region", "FR"}, []string{}},
 		{"aliases opt in", []string{"chihiro"}, []string{}},
@@ -193,9 +246,24 @@ func TestSearchAndGet(t *testing.T) {
 		t.Fatal(err)
 	}
 	if title.StartYear != nil || title.RuntimeMinutes != nil || title.Rating != nil ||
-		title.Votes != nil || len(title.Genres) != 0 || title.Title != `A "quoted" title` ||
+		title.Votes != nil || title.SeasonNumber != nil || title.EpisodeNumber != nil ||
+		len(title.Genres) != 0 || title.Title != `A "quoted" title` ||
 		title.URL != "https://www.imdb.com/title/tt1000002/" {
 		t.Fatalf("incorrect missing fields/quotes/URL: %s", out)
+	}
+	out, _, err = run(t, cache, "get", "tt2000001", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(out), &title); err != nil ||
+		title.SeasonNumber == nil || *title.SeasonNumber != 1 ||
+		title.EpisodeNumber == nil || *title.EpisodeNumber != 1 {
+		t.Fatalf("episode numbers missing from get output: %s, %v", out, err)
+	}
+	out, _, err = run(t, cache, "search", "Pilot", "--parent", "tt1000007",
+		"--fields", "id,season_number,episode_number", "--format", "tsv")
+	if err != nil || out != "tt2000001\t1\t1\n" {
+		t.Fatalf("episode numbers missing from search output: %q, %v", out, err)
 	}
 	if _, _, err := run(t, cache, "get", "tt1000005"); err != nil {
 		t.Fatalf("get must include adult titles: %v", err)
@@ -322,7 +390,7 @@ func TestFiltersRandomCacheAndCompletion(t *testing.T) {
 		t.Fatalf("default random output = %q, err = %v", out, err)
 	}
 	out, _, err = run(t, cache, "random", "--limit", "20", "--include-adult", "--format", "id")
-	if err != nil || len(strings.Fields(out)) != 11 {
+	if err != nil || len(strings.Fields(out)) != 12 {
 		t.Fatalf("explicit random limit = %q, err = %v", out, err)
 	}
 	if _, _, err := run(t, cache, "random", "--sort", "year"); err == nil {
@@ -364,13 +432,18 @@ func TestStatusAndErrors(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.ImportedAt != "2026-01-02T03:04:05Z" || len(status.Datasets) != 3 ||
-		status.Datasets[0].Rows != 11 || status.Datasets[0].Skipped != 3 ||
-		status.Datasets[1].Rows != 6 || status.Datasets[1].Skipped != 1 ||
-		status.Datasets[2].Rows != 4 || status.Datasets[2].Skipped != 3 {
+	if status.ImportedAt != "2026-01-02T03:04:05Z" || len(status.Datasets) != 4 ||
+		status.Datasets[0].Rows != 12 || status.Datasets[0].Skipped != 3 ||
+		status.Datasets[1].Rows != 1 || status.Datasets[1].Skipped != 1 ||
+		status.Datasets[2].Rows != 6 || status.Datasets[2].Skipped != 1 ||
+		status.Datasets[3].Rows != 4 || status.Datasets[3].Skipped != 3 {
 		t.Fatalf("incorrect status: %s", out)
 	}
 	for _, args := range [][]string{
+		{"search"},
+		{"search", "--parent="},
+		{"search", "--parent", "tt1000007", "--exact"},
+		{"search", " ", "--parent", "tt1000007"},
 		{"search", "matrix", "--limit", "0"},
 		{"search", "matrix", "--limit", "1001"},
 		{"search", "matrix", "--year", "-2"},
@@ -392,6 +465,10 @@ func TestStatusAndErrors(t *testing.T) {
 				t.Fatalf("wanted explicit error and empty stdout; got %q, %v", out, err)
 			}
 		})
+	}
+	if _, _, err := run(t, cache, "search", "pilot", "--parent", "bad-id"); err == nil ||
+		!strings.Contains(err.Error(), "--parent must be an IMDb title ID") {
+		t.Fatalf("invalid parent ID should fail explicitly: %v", err)
 	}
 	noOptional := fixtureSnapshot(t, false)
 	for _, flag := range [][]string{{"--include-aliases"}, {"--min-votes", "1"}, {"--min-rating", "0"}} {
@@ -415,6 +492,7 @@ func TestStatusAndErrors(t *testing.T) {
 
 func TestUpdateAtomicityAndValidators(t *testing.T) {
 	good := compressed(t, basics)
+	episode := compressed(t, episodes)
 	aka := compressed(t, aliases)
 	rating := compressed(t, ratings)
 	lastModified := "Fri, 02 Jan 2026 03:04:05 GMT"
@@ -451,6 +529,8 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 		w.Header().Set("Last-Modified", lastModified)
 		data := good
 		switch r.URL.Path {
+		case "/title.episode.tsv.gz":
+			data = episode
 		case "/title.akas.tsv.gz":
 			data = aka
 		case "/title.ratings.tsv.gz":
@@ -485,7 +565,7 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.ImportedAt == "" || len(status.Datasets) != 3 || requests != 3 {
+	if status.ImportedAt == "" || len(status.Datasets) != 4 || requests != 4 {
 		t.Fatalf("bad successful update: %+v, requests: %d", status, requests)
 	}
 	if !strings.Contains(progress.String(), "skipped 3") {
@@ -534,7 +614,7 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 		t.Fatal(updateErr)
 	}
 	oldStatus, err := store.ReadStatus(ctx, oldReader)
-	if err != nil || len(oldStatus.Datasets) != 3 {
+	if err != nil || len(oldStatus.Datasets) != 4 {
 		t.Fatalf("existing reader lost its original snapshot: %+v, %v", oldStatus, err)
 	}
 	if err := oldReader.Close(); err != nil {
@@ -564,7 +644,7 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 		}
 	}()
 	final, err := store.ReadStatus(ctx, db)
-	if err != nil || len(final.Datasets) != 3 {
+	if err != nil || len(final.Datasets) != 4 {
 		t.Fatalf("optional datasets should be retained by default: %+v, %v", final, err)
 	}
 	if err := db.Close(); err != nil {
@@ -580,7 +660,7 @@ func TestUpdateAtomicityAndValidators(t *testing.T) {
 	}
 	defer func() { _ = db2.Close() }()
 	dropped, err := store.ReadStatus(ctx, db2)
-	if err != nil || len(dropped.Datasets) != 1 {
+	if err != nil || len(dropped.Datasets) != 2 {
 		t.Fatalf("explicitly dropped optional datasets remain: %+v, %v", dropped, err)
 	}
 }

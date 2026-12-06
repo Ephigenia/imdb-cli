@@ -122,7 +122,7 @@ func (u Updater) Update(ctx context.Context, options UpdateOptions) (status stor
 			retErr = errors.Join(retErr, db.Close())
 		}
 	}()
-	names := []string{"title.basics"}
+	names := []string{"title.basics", "title.episode"}
 	if aliases {
 		names = append(names, "title.akas")
 	}

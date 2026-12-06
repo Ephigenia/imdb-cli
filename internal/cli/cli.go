@@ -24,43 +24,6 @@ import (
 	"github.com/Ephigenia/imdb-cli/internal/store"
 )
 
-const help = `Usage: imdb [--cache-dir DIR] COMMAND [OPTIONS]
-
-Commands:
-  version             Show the build version
-  update              Download basics and refresh the local snapshot
-                      --aliases --ratings: add optional datasets
-                      --no-aliases --no-ratings: drop optional datasets
-                      --force: ignore cached HTTP validators
-  search QUERY        Search titles; QUERY may be - to read queries from stdin
-                      --type TYPE --year YEAR|FROM..TO --genre GENRE
-                      --min-votes N --min-rating N --sort votes|rating|year|title
-                      --exact --include-adult --include-aliases --region REGION
-  random              Pick random titles using search filters
-  get ID...           Look up one or more IMDb IDs, URLs, or IDs from stdin
-  status              Show snapshot date and dataset counts
-                      --max-age DURATION: fail if the snapshot is too old
-  completion SHELL    Print shell completion for bash, zsh, or fish
-
-Output options for search, random, and get:
-  --format table|tsv|csv|json|jsonl|id (default table; --json is a shortcut)
-  --fields FIELD,...  Select and order fields; use --no-header for delimited output
-  -n LIMIT -t TYPE -y YEAR -q
-
-Search examples:
-  imdb search "spirited away"
-  imdb search "the matrix" --type movie --year 1990..2000 --sort rating
-  imdb search matrix --genre Sci-Fi --min-rating 7.5 --format tsv
-  imdb search - --format jsonl < queries.txt
-  imdb random --genre Horror --min-rating 7
-  imdb search matrix --format id | xargs imdb get
-  printf '%s\n' tt0133093 tt0245429 | imdb get -
-
-The cache can be configured with IMDB_CACHE_DIR or --cache-dir.
-Searches use local data and never download anything. IMDb data is for personal,
-non-commercial use; see README for terms.
-`
-
 var version = "dev"
 
 type ExitError struct {
@@ -143,12 +106,32 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		return usage(err)
 	}
 	args = global.Args()
-	if len(args) == 0 || args[0] == "help" {
+	if len(args) == 0 {
 		_, err := io.WriteString(out, help)
+		return err
+	}
+	if args[0] == "help" {
+		if len(args) == 1 {
+			_, err := io.WriteString(out, help)
+			return err
+		}
+		if len(args) != 2 {
+			return usage(errors.New("help expects at most one command"))
+		}
+		text, ok := commandHelp[args[1]]
+		if !ok {
+			return usage(fmt.Errorf("unknown command %q; run imdb help", args[1]))
+		}
+		_, err := io.WriteString(out, text)
 		return err
 	}
 	command := args[0]
 	if command == "completion" {
+		if (len(args) == 2 && (args[1] == "--help" || args[1] == "-h")) ||
+			(len(args) == 3 && (args[2] == "--help" || args[2] == "-h")) {
+			_, err := io.WriteString(out, commandHelp[command])
+			return err
+		}
 		if len(args) != 2 {
 			return usage(errors.New("completion expects one shell: bash, zsh, or fish"))
 		}
@@ -183,6 +166,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	fs.Var(&types, "type", "title type; repeat or comma-separate values")
 	fs.Var(&types, "t", "title type")
 	fs.Var(&genres, "genre", "exact genre; repeat or comma-separate values")
+	fs.StringVar(&options.ParentTconst, "parent", "", "only titles belonging to this TV series ID")
 	fs.BoolVar(&options.IncludeAdult, "include-adult", false, "include adult and unknown-adult titles")
 	fs.BoolVar(&options.IncludeAliases, "include-aliases", false, "search imported alternate titles")
 	fs.StringVar(&options.Region, "region", "", "alias region; requires --include-aliases")
@@ -198,7 +182,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	maxAge := fs.String("max-age", "", "fail if snapshot is older than this duration (e.g. 7d)")
 	if err := parseInterspersed(fs, expandShortFlags(fs, args[1:])); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, writeErr := io.WriteString(out, help)
+			_, writeErr := io.WriteString(out, commandHelp[command])
 			return writeErr
 		}
 		return usage(err)
@@ -213,7 +197,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	case "search", "random":
 		for _, name := range []string{
 			"type", "t", "year", "y", "genre", "limit", "n", "include-adult",
-			"include-aliases", "region", "min-votes", "min-rating", "sort", "exact",
+			"include-aliases", "region", "parent", "min-votes", "min-rating", "sort", "exact",
 		} {
 			allowedFlags[name] = true
 		}
@@ -303,8 +287,8 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		}
 	}
 	if command == "search" || command == "random" {
-		if command == "search" && fs.NArg() != 1 {
-			return usage(errors.New("search expects one query; quote multi-word queries or use - to read from stdin"))
+		if command == "search" && (fs.NArg() > 1 || (fs.NArg() == 0 && options.ParentTconst == "")) {
+			return usage(errors.New("search expects one query or --parent; quote multi-word queries or use - to read from stdin"))
 		}
 		if command == "random" && fs.NArg() != 0 {
 			return usage(errors.New("random does not accept a query"))
@@ -315,8 +299,11 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		if command == "random" && options.IncludeAliases && options.Region == "" {
 			return usage(errors.New("--include-aliases requires --region with random"))
 		}
-		if command == "search" && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
+		if command == "search" && fs.NArg() == 1 && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
 			return usage(errors.New("search query must not be empty"))
+		}
+		if command == "search" && fs.NArg() == 0 && options.Exact {
+			return usage(errors.New("--exact requires a search query"))
 		}
 	}
 	if command == "get" && fs.NArg() > 0 && (fs.NArg() != 1 || fs.Arg(0) != "-") {
@@ -656,7 +643,10 @@ func normalizeID(value string) (string, error) {
 	return value, nil
 }
 
-var defaultFields = []string{"id", "title", "year", "type", "genres", "rating", "votes", "matched_alias", "url"}
+var defaultFields = []string{
+	"id", "title", "year", "season_number", "episode_number", "type",
+	"genres", "rating", "votes", "matched_alias", "url",
+}
 
 func parseFields(value string) []string {
 	if strings.TrimSpace(value) == "" {
@@ -769,7 +759,8 @@ func writeResults(out io.Writer, titles []search.Title, format string, fields []
 func validField(field string) bool {
 	switch field {
 	case "query", "id", "title", "original_title", "year", "type", "is_adult",
-		"start_year", "end_year", "runtime_minutes", "genres", "rating", "votes",
+		"start_year", "end_year", "runtime_minutes", "season_number", "episode_number",
+		"genres", "rating", "votes",
 		"matched_alias", "url":
 		return true
 	default:
@@ -809,6 +800,10 @@ func fieldValue(title search.Title, field string) any {
 		return title.EndYear
 	case "runtime_minutes":
 		return title.RuntimeMinutes
+	case "season_number":
+		return title.SeasonNumber
+	case "episode_number":
+		return title.EpisodeNumber
 	case "genres":
 		return title.Genres
 	case "rating":
@@ -890,13 +885,13 @@ func writeCompletion(out io.Writer, shell string) error {
 		script = `_imdb() {
   local cur
   cur="${COMP_WORDS[COMP_CWORD]}"
-  COMPREPLY=( $(compgen -W "version update search random get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
+  COMPREPLY=( $(compgen -W "version update search random get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
 }
 complete -F _imdb imdb
 `
 	case "zsh":
 		script = `#compdef imdb
-_arguments '1:command:(version update search random get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
+_arguments '1:command:(version update search random get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
 `
 	case "fish":
 		script = `complete -c imdb -f -a 'version update search random get status completion'
@@ -906,6 +901,7 @@ complete -c imdb -l fields -r
 complete -c imdb -l type -s t -r
 complete -c imdb -l year -s y -r
 complete -c imdb -l genre -r
+complete -c imdb -l parent -r
 complete -c imdb -l limit -s n -r
 complete -c imdb -l min-votes -r
 complete -c imdb -l min-rating -r
