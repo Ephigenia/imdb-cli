@@ -7,7 +7,6 @@ Search a local IMDb dataset snapshot. Run imdb update to download it.
 Commands:
   update      Download and refresh the local snapshot
   search      Search titles
-  random      Pick random titles
   get         Look up titles by IMDb ID or URL
   status      Show snapshot age and dataset counts
   version     Show the build version
@@ -20,6 +19,7 @@ non-commercial use; see README for terms.
 
 const filterHelp = `  -t, --type TYPE       Filter by IMDb title type; repeat or comma-separate
   --parent SERIES_ID    Filter to episodes of the specified IMDb series ID
+  --season N            Filter to episodes with this season number
   -y, --year YEAR       Filter by start year or inclusive FROM..TO range
   --genre GENRE         Match any requested genre; repeat or comma-separate
   --min-votes N         Minimum votes; requires imdb update --ratings
@@ -60,25 +60,11 @@ Filters:
 Examples:
   imdb search "the matrix" --type movie --year 1990..2000
   imdb search --parent tt0944947 --limit 1000
+  imdb search --parent tt0944947 --season 2
   imdb search "episode title" --parent tt0944947 --json
   imdb search "amélie" --include-aliases --region FR
   imdb search - --format jsonl < queries.txt
   imdb search matrix --format id | xargs imdb get
-`,
-	"random": `Usage: imdb random [OPTIONS]
-
-Pick random titles from the local snapshot using the filters below.
-No results exit with status 1; errors exit with status 2. Sorting and exact
-matching are not supported. --include-aliases requires --region with random.
-
-Filters:
-` + filterHelp + `  -n, --limit N         Number of results (default 1, range 1-1000)
-
-` + outputHelp + `
-Examples:
-  imdb random --type movie --genre Horror
-  imdb random --parent tt0944947 --limit 5 --format json
-  imdb random --min-rating 7 --min-votes 1000
 `,
 	"get": `Usage: imdb get [ID|URL ...] [OPTIONS]
 

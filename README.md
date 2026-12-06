@@ -45,7 +45,6 @@ imdb search "amélie" --region FR --include-aliases
 imdb search "matrix" --genre Sci-Fi --min-rating 7.5 --format json
 imdb search "matrix" --include-adult
 imdb get tt0133093 --json
-imdb random --genre Horror --min-rating 7
 imdb status --max-age 7d
 imdb --cache-dir /path/to/cache search "spirited away"
 ```
@@ -79,8 +78,6 @@ command-specific details.
   rather than a substring. `--sort` accepts `votes`, `rating`, `year`, or `title`.
   Short forms include `-n` for `--limit`, `-t` for `--type`, and `-y` for
   `--year`; attached values such as `-n10` are supported.
-- `random` returns a random title, or `--limit N` random titles, using the same
-  filters as `search`.
 - Searches are **literal, case-insensitive substrings**, normalized with Go's
   Unicode lowercasing. There is no accent folding: `amelie` does not match `Amélie`.
   Quotes, `%`, `_`, and FTS operators are literal text, not query syntax.
@@ -94,7 +91,7 @@ command-specific details.
 - By default, results rank exact ID, exact primary title, exact original title,
   other title substrings, then alias-only matches. Ties sort by start year
   descending, title, and ID; `--sort` replaces this order. `--limit` defaults to
-  20 for search (1 for random) and accepts 1–1000.
+  20 and accepts 1–1000.
 - Human output includes ID, title, year/range, season and episode numbers (for
   episodes), type, genres, rating, votes, matched alias, and URL. Missing values
   display as `-`. JSON searches return arrays (including `[]` for no matches); a

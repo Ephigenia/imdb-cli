@@ -27,10 +27,10 @@ type Options struct {
 	Genres         []string
 	Region         string
 	ParentTconst   string
+	Season         int // -1 when unset
 	IncludeAdult   bool
 	IncludeAliases bool
 	Exact          bool
-	Random         bool
 	MinVotes       int64
 	MinRating      float64
 	MinRatingSet   bool
@@ -69,18 +69,18 @@ func episodeProjection(imported bool) (string, string) {
 
 func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr error) {
 	q := strings.ToLower(strings.TrimSpace(o.Query))
-	if q == "" && !o.Random && o.ParentTconst == "" {
+	if q == "" && o.ParentTconst == "" {
 		return nil, errors.New("search query must not be empty")
 	}
-	if q == "" && !o.Random && o.Exact {
+	if q == "" && o.Exact {
 		return nil, errors.New("--exact requires a search query")
 	}
 	if o.Limit < 1 || o.Limit > 1000 {
 		return nil, errors.New("--limit must be between 1 and 1000")
 	}
-	if o.Year < -1 || o.YearFrom < 0 || o.YearTo < 0 || o.MinVotes < 0 ||
+	if o.Year < -1 || o.Season < -1 || o.YearFrom < 0 || o.YearTo < 0 || o.MinVotes < 0 ||
 		math.IsNaN(o.MinRating) || math.IsInf(o.MinRating, 0) || o.MinRating < 0 || o.MinRating > 10 {
-		return nil, errors.New("year and vote thresholds must be nonnegative; --min-rating must be between 0 and 10")
+		return nil, errors.New("year, season, and vote thresholds must be nonnegative; --min-rating must be between 0 and 10")
 	}
 	if o.YearRange && o.YearFrom > o.YearTo {
 		return nil, errors.New("--year range start must not exceed its end")
@@ -88,16 +88,13 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	if o.Sort != "" && o.Sort != "votes" && o.Sort != "rating" && o.Sort != "year" && o.Sort != "title" {
 		return nil, errors.New("--sort must be votes, rating, year, or title")
 	}
-	if o.Random && o.Sort != "" {
-		return nil, errors.New("--sort cannot be used with random")
-	}
 	if o.Region != "" && !o.IncludeAliases {
 		return nil, errors.New("--region requires --include-aliases")
 	}
 	if o.ParentTconst != "" && !dataset.ValidID(o.ParentTconst) {
 		return nil, errors.New("--parent must be an IMDb title ID (tt followed by digits)")
 	}
-	needsAliases := o.IncludeAliases && (!o.Random || o.Region != "")
+	needsAliases := o.IncludeAliases
 	status, err := store.ReadStatus(ctx, db)
 	if err != nil {
 		return nil, err
@@ -115,7 +112,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	if o.MinRatingSet && !has["title.ratings"] {
 		return nil, errors.New("ratings are not imported; run imdb update --ratings")
 	}
-	if o.ParentTconst != "" && !has["title.episode"] {
+	if (o.ParentTconst != "" || o.Season >= 0) && !has["title.episode"] {
 		return nil, errors.New("episode relationships are not imported; run imdb update")
 	}
 	episodeFields, episodeJoin := episodeProjection(has["title.episode"])
@@ -135,9 +132,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	}
 	query := `WITH hits AS (`
 	var args []any
-	if o.Random {
-		query += `SELECT t.tconst,3 AS rank,NULL AS matched_alias FROM titles t`
-	} else if q == "" {
+	if q == "" {
 		query += `SELECT e.tconst,3 AS rank,NULL AS matched_alias FROM episodes e WHERE e.parent_tconst=?`
 		args = append(args, o.ParentTconst)
 	} else {
@@ -152,7 +147,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 		args = append(args, q, q, q, q)
 		args = append(args, titleArgs...)
 	}
-	if o.IncludeAliases && !o.Random && q != "" {
+	if o.IncludeAliases && q != "" {
 		query += ` UNION ALL SELECT a.title_id,4,MIN(a.title) FROM aliases a WHERE (` + aliasMatch + `)`
 		args = append(args, aliasArgs...)
 		if o.Region != "" {
@@ -208,6 +203,10 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 		query += " AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.parent_tconst=?)"
 		args = append(args, o.ParentTconst)
 	}
+	if o.Season >= 0 {
+		query += " AND EXISTS(SELECT 1 FROM episodes e WHERE e.tconst=t.tconst AND e.season_number=?)"
+		args = append(args, o.Season)
+	}
 	if o.MinVotes > 0 {
 		query += " AND r.num_votes>=?"
 		args = append(args, o.MinVotes)
@@ -226,11 +225,7 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	case "title":
 		query += " ORDER BY t.search_primary,t.tconst"
 	default:
-		if o.Random {
-			query += " ORDER BY RANDOM()"
-		} else {
-			query += " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst"
-		}
+		query += " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst"
 	}
 	query += " LIMIT ?"
 	args = append(args, o.Limit)

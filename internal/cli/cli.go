@@ -140,7 +140,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		}
 		return nil
 	}
-	if command != "search" && command != "random" && command != "get" &&
+	if command != "search" && command != "get" &&
 		command != "update" && command != "status" && command != "version" {
 		return usage(fmt.Errorf("unknown command %q; run imdb help", command))
 	}
@@ -167,6 +167,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	fs.Var(&types, "t", "title type")
 	fs.Var(&genres, "genre", "exact genre; repeat or comma-separate values")
 	fs.StringVar(&options.ParentTconst, "parent", "", "only titles belonging to this TV series ID")
+	fs.IntVar(&options.Season, "season", -1, "only episodes with this season number")
 	fs.BoolVar(&options.IncludeAdult, "include-adult", false, "include adult and unknown-adult titles")
 	fs.BoolVar(&options.IncludeAliases, "include-aliases", false, "search imported alternate titles")
 	fs.StringVar(&options.Region, "region", "", "alias region; requires --include-aliases")
@@ -188,16 +189,16 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		return usage(err)
 	}
 	allowedFlags := map[string]bool{"cache-dir": true, "json": true}
-	if command == "search" || command == "random" || command == "get" {
+	if command == "search" || command == "get" {
 		for _, name := range []string{"format", "fields", "no-header", "quiet", "q"} {
 			allowedFlags[name] = true
 		}
 	}
 	switch command {
-	case "search", "random":
+	case "search":
 		for _, name := range []string{
 			"type", "t", "year", "y", "genre", "limit", "n", "include-adult",
-			"include-aliases", "region", "parent", "min-votes", "min-rating", "sort", "exact",
+			"include-aliases", "region", "parent", "season", "min-votes", "min-rating", "sort", "exact",
 		} {
 			allowedFlags[name] = true
 		}
@@ -236,18 +237,18 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 			return usage(fmt.Errorf("unknown output field %q", field))
 		}
 	}
-	limitSet := false
 	yearSet := false
+	seasonSet := false
 	maxAgeSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "min-rating" {
 			options.MinRatingSet = true
 		}
-		if f.Name == "limit" || f.Name == "n" {
-			limitSet = true
-		}
 		if f.Name == "year" || f.Name == "y" {
 			yearSet = true
+		}
+		if f.Name == "season" {
+			seasonSet = true
 		}
 		if f.Name == "max-age" {
 			maxAgeSet = true
@@ -268,6 +269,9 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 	if options.MinVotes < 0 {
 		return usage(errors.New("--min-votes must be nonnegative"))
 	}
+	if seasonSet && options.Season < 0 {
+		return usage(errors.New("--season must be nonnegative"))
+	}
 	if math.IsNaN(options.MinRating) || math.IsInf(options.MinRating, 0) || options.MinRating < 0 || options.MinRating > 10 {
 		return usage(errors.New("--min-rating must be between 0 and 10"))
 	}
@@ -278,31 +282,19 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		options.Sort != "year" && options.Sort != "title" {
 		return usage(errors.New("--sort must be votes, rating, year, or title"))
 	}
-	if command == "random" && options.Sort != "" {
-		return usage(errors.New("--sort cannot be used with random"))
-	}
 	if *yearArg != "" {
 		if err := parseYear(*yearArg, &options); err != nil {
 			return usage(err)
 		}
 	}
-	if command == "search" || command == "random" {
-		if command == "search" && (fs.NArg() > 1 || (fs.NArg() == 0 && options.ParentTconst == "")) {
+	if command == "search" {
+		if fs.NArg() > 1 || (fs.NArg() == 0 && options.ParentTconst == "") {
 			return usage(errors.New("search expects one query or --parent; quote multi-word queries or use - to read from stdin"))
 		}
-		if command == "random" && fs.NArg() != 0 {
-			return usage(errors.New("random does not accept a query"))
-		}
-		if command == "random" && options.Exact {
-			return usage(errors.New("--exact cannot be used with random"))
-		}
-		if command == "random" && options.IncludeAliases && options.Region == "" {
-			return usage(errors.New("--include-aliases requires --region with random"))
-		}
-		if command == "search" && fs.NArg() == 1 && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
+		if fs.NArg() == 1 && fs.Arg(0) != "-" && strings.TrimSpace(fs.Arg(0)) == "" {
 			return usage(errors.New("search query must not be empty"))
 		}
-		if command == "search" && fs.NArg() == 0 && options.Exact {
+		if fs.NArg() == 0 && options.Exact {
 			return usage(errors.New("--exact requires a search query"))
 		}
 	}
@@ -369,22 +361,14 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 			return nil
 		}
 		return writeStatus(out, status, *jsonOutput)
-	case "search", "random":
-		if command == "random" {
-			options.Random = true
-			if !limitSet {
-				options.Limit = 1
-			}
-		}
+	case "search":
 		db, err := store.Open(ctx, cache)
 		if err != nil {
 			return err
 		}
 		defer func() { retErr = errors.Join(retErr, db.Close()) }()
 		var results []search.Title
-		if command == "random" {
-			results, err = search.Search(ctx, db, options)
-		} else if fs.Arg(0) == "-" {
+		if fs.Arg(0) == "-" {
 			queries, readErr := readLines(in)
 			if readErr != nil {
 				return readErr
@@ -417,7 +401,7 @@ func RunWithIO(ctx context.Context, args []string, in io.Reader, out, stderr io.
 		if *quiet {
 			return nil
 		}
-		batch := command == "search" && fs.Arg(0) == "-"
+		batch := fs.Arg(0) == "-"
 		return writeResults(out, results, *format, parseFields(*fieldsArg), *noHeader, batch)
 	case "get":
 		ids := make([]string, 0)
@@ -885,16 +869,16 @@ func writeCompletion(out io.Writer, shell string) error {
 		script = `_imdb() {
   local cur
   cur="${COMP_WORDS[COMP_CWORD]}"
-  COMPREPLY=( $(compgen -W "version update search random get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
+  COMPREPLY=( $(compgen -W "version update search get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
 }
 complete -F _imdb imdb
 `
 	case "zsh":
 		script = `#compdef imdb
-_arguments '1:command:(version update search random get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
+_arguments '1:command:(version update search get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
 `
 	case "fish":
-		script = `complete -c imdb -f -a 'version update search random get status completion'
+		script = `complete -c imdb -f -a 'version update search get status completion'
 complete -c imdb -l cache-dir -r
 complete -c imdb -l format -x -a 'table tsv csv json jsonl id'
 complete -c imdb -l fields -r
@@ -902,6 +886,7 @@ complete -c imdb -l type -s t -r
 complete -c imdb -l year -s y -r
 complete -c imdb -l genre -r
 complete -c imdb -l parent -r
+complete -c imdb -l season -r
 complete -c imdb -l limit -s n -r
 complete -c imdb -l min-votes -r
 complete -c imdb -l min-rating -r

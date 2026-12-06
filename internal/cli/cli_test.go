@@ -137,7 +137,7 @@ func TestCommandHelp(t *testing.T) {
 			t.Fatalf("main help %v: %q, stderr %q, err %v", args, out, stderr, err)
 		}
 	}
-	for _, command := range []string{"search", "update", "random", "get", "status", "version", "completion"} {
+	for _, command := range []string{"search", "update", "get", "status", "version", "completion"} {
 		t.Run(command, func(t *testing.T) {
 			for _, args := range [][]string{{command, "--help"}, {command, "-h"}, {"help", command}} {
 				out, stderr, err := run(t, cache, args...)
@@ -371,7 +371,7 @@ func TestStdinBatchLookupAndSearch(t *testing.T) {
 	}
 }
 
-func TestFiltersRandomCacheAndCompletion(t *testing.T) {
+func TestFiltersCacheAndCompletion(t *testing.T) {
 	cache := fixtureSnapshot(t, true)
 	out, _, err := run(t, cache, "search", "matrix", "--type", "movie,tvSeries", "--genre", "Comedy", "--genre", "Sci-Fi", "--json")
 	if err != nil {
@@ -380,21 +380,6 @@ func TestFiltersRandomCacheAndCompletion(t *testing.T) {
 	var titles []search.Title
 	if err := json.Unmarshal([]byte(out), &titles); err != nil || len(titles) != 2 {
 		t.Fatalf("type and OR genre filters = %q, err %v", out, err)
-	}
-	out, _, err = run(t, cache, "random", "--type", "movie", "--limit", "2", "--format", "id")
-	if err != nil || len(strings.Fields(out)) != 2 {
-		t.Fatalf("random output = %q, err = %v", out, err)
-	}
-	out, _, err = run(t, cache, "random", "--format", "id")
-	if err != nil || len(strings.Fields(out)) != 1 {
-		t.Fatalf("default random output = %q, err = %v", out, err)
-	}
-	out, _, err = run(t, cache, "random", "--limit", "20", "--include-adult", "--format", "id")
-	if err != nil || len(strings.Fields(out)) != 12 {
-		t.Fatalf("explicit random limit = %q, err = %v", out, err)
-	}
-	if _, _, err := run(t, cache, "random", "--sort", "year"); err == nil {
-		t.Fatal("random should reject --sort")
 	}
 	_, _, err = run(t, cache, "status", "--max-age", "7d")
 	if ExitCode(err) != 1 {
