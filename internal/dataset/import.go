@@ -18,18 +18,18 @@ import (
 )
 
 var required = map[string][]string{
-	"title.basics":  {"tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"},
-	"title.akas":    {"titleId", "title", "region", "language"},
-	"title.ratings": {"tconst", "averageRating", "numVotes"},
-	"title.episode": {"tconst", "parentTconst", "seasonNumber", "episodeNumber"},
+	store.DatasetBasics:  {"tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"},
+	store.DatasetAkas:    {"titleId", "title", "region", "language"},
+	store.DatasetRatings: {"tconst", "averageRating", "numVotes"},
+	store.DatasetEpisode: {"tconst", "parentTconst", "seasonNumber", "episodeNumber"},
 }
 
 var inserts = map[string]string{
-	"title.basics": `INSERT INTO titles VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-	"title.akas": `INSERT INTO aliases(title_id,title,region,language,search_title)
+	store.DatasetBasics: `INSERT INTO titles VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+	store.DatasetAkas: `INSERT INTO aliases(title_id,title,region,language,search_title)
 		SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
-	"title.ratings": `INSERT INTO ratings SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
-	"title.episode": `INSERT INTO episodes(tconst,parent_tconst,season_number,episode_number)
+	store.DatasetRatings: `INSERT INTO ratings SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
+	store.DatasetEpisode: `INSERT INTO episodes(tconst,parent_tconst,season_number,episode_number)
 		SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM titles WHERE tconst=?)
 		AND EXISTS(SELECT 1 FROM titles WHERE tconst=?)`,
 }
@@ -174,7 +174,7 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 	if err := scanner.Err(); err != nil {
 		return stats, fmt.Errorf("%s: read gzip/TSV: %w", name, err)
 	}
-	if stats.Rows == 0 && name == "title.basics" {
+	if stats.Rows == 0 && name == store.DatasetBasics {
 		return stats, fmt.Errorf("%s: no valid titles", name)
 	}
 	if err := stmt.Close(); err != nil {
@@ -188,7 +188,7 @@ func Import(ctx context.Context, db *sql.DB, path, name string, progress io.Writ
 
 func values(name string, get func(string) string) ([]any, bool) {
 	switch name {
-	case "title.basics":
+	case store.DatasetBasics:
 		id, title, original := get("tconst"), get("primaryTitle"), get("originalTitle")
 		adult, a := integer(get("isAdult"))
 		start, b := integer(get("startYear"))
@@ -199,10 +199,10 @@ func values(name string, get func(string) string) ([]any, bool) {
 			return nil, false
 		}
 		return []any{id, get("titleType"), title, original, adult, start, end, runtime, get("genres"), strings.ToLower(title), strings.ToLower(original)}, true
-	case "title.akas":
+	case store.DatasetAkas:
 		id, title := get("titleId"), get("title")
 		return []any{id, title, get("region"), get("language"), strings.ToLower(title), id}, ValidID(id) && title != ""
-	case "title.ratings":
+	case store.DatasetRatings:
 		id := get("tconst")
 		votes, valid := integer(get("numVotes"))
 		var rating *float64
@@ -214,7 +214,7 @@ func values(name string, get func(string) string) ([]any, bool) {
 			rating = &n
 		}
 		return []any{id, rating, votes, id}, valid && ValidID(id)
-	case "title.episode":
+	case store.DatasetEpisode:
 		id, parent := get("tconst"), get("parentTconst")
 		season, a := integer(get("seasonNumber"))
 		episode, b := integer(get("episodeNumber"))

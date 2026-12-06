@@ -632,6 +632,57 @@ func normalizeID(value string) (string, error) {
 	return value, nil
 }
 
+// outputField couples a selectable output field name with its accessor.
+// This catalog is the single source of truth for --fields validation and
+// value extraction; keep its order in sync with the help text field list.
+type outputField struct {
+	name  string
+	value func(search.Title) any
+}
+
+var outputFields = []outputField{
+	{"query", func(t search.Title) any { return t.Query }},
+	{"id", func(t search.Title) any { return t.ID }},
+	{"title", func(t search.Title) any { return t.Title }},
+	{"original_title", func(t search.Title) any { return t.OriginalTitle }},
+	{"year", yearValue},
+	{"type", func(t search.Title) any { return t.Type }},
+	{"is_adult", func(t search.Title) any { return t.Adult }},
+	{"start_year", func(t search.Title) any { return t.StartYear }},
+	{"end_year", func(t search.Title) any { return t.EndYear }},
+	{"runtime_minutes", func(t search.Title) any { return t.RuntimeMinutes }},
+	{"season_number", func(t search.Title) any { return t.SeasonNumber }},
+	{"episode_number", func(t search.Title) any { return t.EpisodeNumber }},
+	{"genres", func(t search.Title) any { return t.Genres }},
+	{"rating", func(t search.Title) any { return t.Rating }},
+	{"votes", func(t search.Title) any { return t.Votes }},
+	{"matched_alias", func(t search.Title) any { return t.MatchedAlias }},
+	{"url", func(t search.Title) any { return t.URL }},
+}
+
+var fieldAccessors = func() map[string]func(search.Title) any {
+	accessors := make(map[string]func(search.Title) any, len(outputFields))
+	for _, field := range outputFields {
+		accessors[field.name] = field.value
+	}
+	return accessors
+}()
+
+// yearValue renders start_year, appending "-end_year" for ranges.
+func yearValue(t search.Title) any {
+	if t.StartYear == nil {
+		return nil
+	}
+	year := formatInt64Ptr(t.StartYear)
+	if t.EndYear != nil {
+		year += "-" + formatInt64Ptr(t.EndYear)
+	}
+	return year
+}
+
+// defaultFields is the field selection used when --fields is not given.
+// Every entry must exist in outputFields; the order is intentional and
+// differs from the catalog order.
 var defaultFields = []string{
 	"id", "title", "year", "season_number", "episode_number", "type",
 	"genres", "rating", "votes", "matched_alias", "url",
@@ -746,66 +797,16 @@ func writeResults(out io.Writer, titles []search.Title, format string, fields []
 }
 
 func validField(field string) bool {
-	switch field {
-	case "query", "id", "title", "original_title", "year", "type", "is_adult",
-		"start_year", "end_year", "runtime_minutes", "season_number", "episode_number",
-		"genres", "rating", "votes",
-		"matched_alias", "url":
-		return true
-	default:
-		return false
-	}
+	_, ok := fieldAccessors[field]
+	return ok
 }
 
 func fieldValue(title search.Title, field string) any {
-	switch field {
-	case "query":
-		return title.Query
-	case "id":
-		return title.ID
-	case "title":
-		return title.Title
-	case "original_title":
-		return title.OriginalTitle
-	case "year":
-		if title.StartYear == nil {
-			return nil
-		}
-		year := formatInt64Ptr(title.StartYear)
-		if title.EndYear != nil {
-			year += "-" + formatInt64Ptr(title.EndYear)
-		}
-		if year == "-" {
-			return nil
-		}
-		return year
-	case "type":
-		return title.Type
-	case "is_adult":
-		return title.Adult
-	case "start_year":
-		return title.StartYear
-	case "end_year":
-		return title.EndYear
-	case "runtime_minutes":
-		return title.RuntimeMinutes
-	case "season_number":
-		return title.SeasonNumber
-	case "episode_number":
-		return title.EpisodeNumber
-	case "genres":
-		return title.Genres
-	case "rating":
-		return title.Rating
-	case "votes":
-		return title.Votes
-	case "matched_alias":
-		return title.MatchedAlias
-	case "url":
-		return title.URL
-	default:
+	accessor, ok := fieldAccessors[field]
+	if !ok {
 		return nil
 	}
+	return accessor(title)
 }
 
 func fieldStrings(title search.Title, fields []string) []string {
@@ -867,49 +868,88 @@ func writeStatus(out io.Writer, status store.Status, asJSON bool) error {
 	return nil
 }
 
+// completionFlag describes one CLI flag for completion-script generation.
+// This inventory is the single source for all three shells.
+type completionFlag struct {
+	long     string
+	short    string
+	takesArg bool
+	choices  []string
+}
+
+var completionCommands = []string{"version", "update", "search", "get", "status", "completion"}
+
+var completionFlags = []completionFlag{
+	{long: "cache-dir", takesArg: true},
+	{long: "format", takesArg: true, choices: []string{"table", "tsv", "csv", "json", "jsonl", "id"}},
+	{long: "fields", takesArg: true},
+	{long: "json"},
+	{long: "no-header"},
+	{long: "quiet", short: "q"},
+	{long: "type", short: "t", takesArg: true},
+	{long: "year", short: "y", takesArg: true},
+	{long: "genre", takesArg: true},
+	{long: "parent", takesArg: true},
+	{long: "season", takesArg: true},
+	{long: "min-votes", takesArg: true},
+	{long: "min-rating", takesArg: true},
+	{long: "sort", takesArg: true, choices: []string{"votes", "rating", "year", "title"}},
+	{long: "exact"},
+	{long: "include-adult"},
+	{long: "include-aliases"},
+	{long: "region", takesArg: true},
+	{long: "limit", short: "n", takesArg: true},
+	{long: "aliases"},
+	{long: "ratings"},
+	{long: "no-aliases"},
+	{long: "no-ratings"},
+	{long: "force"},
+	{long: "max-age", takesArg: true},
+}
+
+func completionFlagWords() string {
+	var words []string
+	for _, f := range completionFlags {
+		words = append(words, "--"+f.long)
+		if f.short != "" {
+			words = append(words, "-"+f.short)
+		}
+	}
+	return strings.Join(words, " ")
+}
+
 func writeCompletion(out io.Writer, shell string) error {
+	commands := strings.Join(completionCommands, " ")
 	var script string
 	switch shell {
 	case "bash":
-		script = `_imdb() {
+		script = fmt.Sprintf(`_imdb() {
   local cur
   cur="${COMP_WORDS[COMP_CWORD]}"
-  COMPREPLY=( $(compgen -W "version update search get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --season --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
+  COMPREPLY=( $(compgen -W "%s %s" -- "$cur") )
 }
 complete -F _imdb imdb
-`
+`, commands, completionFlagWords())
 	case "zsh":
-		script = `#compdef imdb
-_arguments '1:command:(version update search get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --season --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
-`
+		script = fmt.Sprintf(`#compdef imdb
+_arguments '1:command:(%s)' '*:option:(%s)'
+`, commands, completionFlagWords())
 	case "fish":
-		script = `complete -c imdb -f -a 'version update search get status completion'
-complete -c imdb -l cache-dir -r
-complete -c imdb -l format -x -a 'table tsv csv json jsonl id'
-complete -c imdb -l fields -r
-complete -c imdb -l type -s t -r
-complete -c imdb -l year -s y -r
-complete -c imdb -l genre -r
-complete -c imdb -l parent -r
-complete -c imdb -l season -r
-complete -c imdb -l limit -s n -r
-complete -c imdb -l min-votes -r
-complete -c imdb -l min-rating -r
-complete -c imdb -l sort -x -a 'votes rating year title'
-complete -c imdb -l exact
-complete -c imdb -l include-adult
-complete -c imdb -l include-aliases
-complete -c imdb -l region -r
-complete -c imdb -l json
-complete -c imdb -l no-header
-complete -c imdb -l quiet -s q
-complete -c imdb -l aliases
-complete -c imdb -l ratings
-complete -c imdb -l no-aliases
-complete -c imdb -l no-ratings
-complete -c imdb -l force
-complete -c imdb -l max-age -r
-`
+		var b strings.Builder
+		fmt.Fprintf(&b, "complete -c imdb -f -a '%s'\n", commands)
+		for _, f := range completionFlags {
+			fmt.Fprintf(&b, "complete -c imdb -l %s", f.long)
+			if f.short != "" {
+				fmt.Fprintf(&b, " -s %s", f.short)
+			}
+			if len(f.choices) > 0 {
+				fmt.Fprintf(&b, " -x -a '%s'", strings.Join(f.choices, " "))
+			} else if f.takesArg {
+				b.WriteString(" -r")
+			}
+			b.WriteByte('\n')
+		}
+		script = b.String()
 	default:
 		return errors.New("completion shell must be bash, zsh, or fish")
 	}

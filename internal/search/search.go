@@ -110,19 +110,19 @@ func Search(ctx context.Context, db *sql.DB, o Options) (results []Title, retErr
 	for _, d := range status.Datasets {
 		has[d.Name] = true
 	}
-	if needsAliases && !has["title.akas"] {
+	if needsAliases && !has[store.DatasetAkas] {
 		return nil, errors.New("aliases are not imported; run imdb update --aliases")
 	}
-	if o.MinVotes > 0 && !has["title.ratings"] {
+	if o.MinVotes > 0 && !has[store.DatasetRatings] {
 		return nil, errors.New("ratings are not imported; run imdb update --ratings")
 	}
-	if o.MinRatingSet && !has["title.ratings"] {
+	if o.MinRatingSet && !has[store.DatasetRatings] {
 		return nil, errors.New("ratings are not imported; run imdb update --ratings")
 	}
-	if (o.ParentTconst != "" || o.Season >= 0) && !has["title.episode"] {
+	if (o.ParentTconst != "" || o.Season >= 0) && !has[store.DatasetEpisode] {
 		return nil, errors.New("episode relationships are not imported; run imdb update")
 	}
-	episodeFields, episodeJoin := episodeProjection(has["title.episode"])
+	episodeFields, episodeJoin := episodeProjection(has[store.DatasetEpisode])
 	titleMatch := "instr(t.search_primary,?)>0 OR instr(t.search_original,?)>0"
 	aliasMatch := "instr(a.search_title,?)>0"
 	titleArgs := []any{q, q}
@@ -264,7 +264,7 @@ func Get(ctx context.Context, db *sql.DB, id string) (Title, error) {
 	}
 	hasEpisodes := false
 	for _, d := range status.Datasets {
-		if d.Name == "title.episode" {
+		if d.Name == store.DatasetEpisode {
 			hasEpisodes = true
 			break
 		}

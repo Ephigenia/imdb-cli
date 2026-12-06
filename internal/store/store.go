@@ -15,6 +15,15 @@ import (
 
 const Filename = "imdb.sqlite"
 
+// Dataset names recorded in the snapshot status metadata. search gates
+// optional features on their presence; dataset keys imports by them.
+const (
+	DatasetBasics  = "title.basics"
+	DatasetAkas    = "title.akas"
+	DatasetRatings = "title.ratings"
+	DatasetEpisode = "title.episode"
+)
+
 type Dataset struct {
 	Name    string `json:"name"`
 	Rows    int64  `json:"rows"`

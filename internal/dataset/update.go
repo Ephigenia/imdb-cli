@@ -88,9 +88,9 @@ func (u Updater) Update(ctx context.Context, options UpdateOptions) (status stor
 			}
 			for _, dataset := range oldStatus.Datasets {
 				switch dataset.Name {
-				case "title.akas":
+				case store.DatasetAkas:
 					aliases = aliases || !options.DropAliases
-				case "title.ratings":
+				case store.DatasetRatings:
 					ratings = ratings || !options.DropRatings
 				}
 			}
@@ -122,12 +122,12 @@ func (u Updater) Update(ctx context.Context, options UpdateOptions) (status stor
 			retErr = errors.Join(retErr, db.Close())
 		}
 	}()
-	names := []string{"title.basics", "title.episode"}
+	names := []string{store.DatasetBasics, store.DatasetEpisode}
 	if aliases {
-		names = append(names, "title.akas")
+		names = append(names, store.DatasetAkas)
 	}
 	if ratings {
-		names = append(names, "title.ratings")
+		names = append(names, store.DatasetRatings)
 	}
 	for _, name := range names {
 		archive, err := u.download(ctx, name+".tsv.gz", options.Force)
