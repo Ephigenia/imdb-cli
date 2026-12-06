@@ -40,6 +40,7 @@ imdb version
 imdb update --aliases --ratings
 imdb search "the matrix" --type movie --year 1990..2000 --limit 10
 imdb search --parent tt0944947 --limit 1000
+imdb search --parent tt0944947 --season 2
 imdb search "episode title" --parent tt0944947
 imdb search "amélie" --region FR --include-aliases
 imdb search "matrix" --genre Sci-Fi --min-rating 7.5 --format json
@@ -73,7 +74,8 @@ command-specific details.
   Repeat or comma-separate `--type` values. Repeat `--genre` to match any of the
   requested genres. `--min-rating` and `--min-votes` require imported ratings.
   `--parent` filters to episodes belonging to the specified TV series IMDb
-  ID, for example `--parent tt0944947`.
+  ID, for example `--parent tt0944947`. `--season` filters to episodes with
+  the given season number, for example `--parent tt0944947 --season 2`.
   `--exact` matches a complete primary/original title (or alias when enabled),
   rather than a substring. `--sort` accepts `votes`, `rating`, `year`, or `title`.
   Short forms include `-n` for `--limit`, `-t` for `--type`, and `-y` for

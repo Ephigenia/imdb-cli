@@ -36,6 +36,8 @@ x	The Matrix Secret	tt1000005	movie	The Matrix Secret	1	2024	\N	90	Drama
 x	Matrix Unknown	tt1000006	novelType	Matrix Unknown	\N	\N	\N	\N	\N
 x	Series Name	tt1000007	tvSeries	Series Name	0	2000	2005	30	Comedy
 x	Pilot Episode	tt2000001	tvEpisode	Pilot Episode	0	2001	\N	30	Comedy
+x	Second Series	tt3000001	tvSeries	Second Series	0	2001	2003	30	Drama
+x	Season Opener	tt3000002	tvEpisode	Season Opener	0	2002	\N	30	Drama
 x	Broken numeric	tt1000008	movie	Broken numeric	0	not-a-year	\N	90	Drama
 x	Broken adult	tt1000009	movie	Broken adult	2	2000	\N	90	Drama
 x	Broken ID	wrong	movie	Broken ID	0	2000	\N	90	Drama
@@ -63,6 +65,7 @@ const ratings = `numVotes	tconst	averageRating
 
 const episodes = `tconst	parentTconst	seasonNumber	episodeNumber
 tt2000001	tt1000007	1	1
+tt3000002	tt3000001	2	1
 tt9999998	tt1000007	1	2
 `
 
@@ -181,6 +184,10 @@ func TestSearchAndGet(t *testing.T) {
 		{"parent without query with aliases", []string{"--parent", "tt1000007", "--include-aliases"}, []string{"tt2000001"}},
 		{"parent without query excluded by filter", []string{"--parent", "tt1000007", "--type", "movie"}, []string{}},
 		{"parent without matching episodes", []string{"--parent", "tt0133093"}, []string{}},
+		{"season filter", []string{"--parent", "tt3000001", "--season", "2"}, []string{"tt3000002"}},
+		{"season excludes other seasons", []string{"--parent", "tt3000001", "--season", "1"}, []string{}},
+		{"season with query", []string{"Pilot", "--season", "1"}, []string{"tt2000001"}},
+		{"season zero matches nothing", []string{"Pilot", "--season", "0"}, []string{}},
 		{"aliases deduplicated", []string{"chihiro", "--include-aliases", "--region", "fr"}, []string{"tt0245429"}},
 		{"alias region excluded", []string{"reloaded", "--include-aliases", "--region", "FR"}, []string{}},
 		{"aliases opt in", []string{"chihiro"}, []string{}},
@@ -418,8 +425,8 @@ func TestStatusAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status.ImportedAt != "2026-01-02T03:04:05Z" || len(status.Datasets) != 4 ||
-		status.Datasets[0].Rows != 12 || status.Datasets[0].Skipped != 3 ||
-		status.Datasets[1].Rows != 1 || status.Datasets[1].Skipped != 1 ||
+		status.Datasets[0].Rows != 14 || status.Datasets[0].Skipped != 3 ||
+		status.Datasets[1].Rows != 2 || status.Datasets[1].Skipped != 1 ||
 		status.Datasets[2].Rows != 6 || status.Datasets[2].Skipped != 1 ||
 		status.Datasets[3].Rows != 4 || status.Datasets[3].Skipped != 3 {
 		t.Fatalf("incorrect status: %s", out)
@@ -433,6 +440,7 @@ func TestStatusAndErrors(t *testing.T) {
 		{"search", "matrix", "--limit", "1001"},
 		{"search", "matrix", "--year", "-2"},
 		{"search", "matrix", "--year", "-1"},
+		{"search", "matrix", "--season", "-1"},
 		{"search", "matrix", "--min-votes", "-1"},
 		{"search", "matrix", "--region", "FR"},
 		{"search", " "},

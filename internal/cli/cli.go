@@ -869,13 +869,13 @@ func writeCompletion(out io.Writer, shell string) error {
 		script = `_imdb() {
   local cur
   cur="${COMP_WORDS[COMP_CWORD]}"
-  COMPREPLY=( $(compgen -W "version update search get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
+  COMPREPLY=( $(compgen -W "version update search get status completion --cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --season --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age" -- "$cur") )
 }
 complete -F _imdb imdb
 `
 	case "zsh":
 		script = `#compdef imdb
-_arguments '1:command:(version update search get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
+_arguments '1:command:(version update search get status completion)' '*:option:(--cache-dir --format --fields --json --no-header --quiet -q --type -t --year -y --genre --parent --season --min-votes --min-rating --sort --exact --include-adult --include-aliases --region --limit -n --aliases --ratings --no-aliases --no-ratings --force --max-age)'
 `
 	case "fish":
 		script = `complete -c imdb -f -a 'version update search get status completion'
