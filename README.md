@@ -91,9 +91,10 @@ command-specific details.
   `--year` matches the start year; `--genre` matches one complete genre without
   regard to ASCII case. `--min-votes` requires imported ratings.
 - By default, results rank exact ID, exact primary title, exact original title,
-  other title substrings, then alias-only matches. Ties sort by start year
-  descending, title, and ID; `--sort` replaces this order. `--limit` defaults to
-  20 and accepts 1–1000.
+  other title substrings, then alias-only matches. With no `--type` filter,
+  movies are preferred within the same relevance rank. Ties sort by start year
+  descending, title, and ID; `--sort` replaces this order. `--limit` defaults
+  to 20 and accepts 1–1000.
 - Human output includes ID, title, year/range, season and episode numbers (for
   episodes), type, genres, rating, votes, matched alias, and URL. Missing values
   display as `-`. JSON searches return arrays (including `[]` for no matches); a

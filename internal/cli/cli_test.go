@@ -195,7 +195,7 @@ func TestSearchAndGet(t *testing.T) {
 		{"no accent folding", []string{"amelie"}, []string{}},
 		{"quotes literal", []string{`"quoted"`}, []string{"tt1000002"}},
 		{"leading quote preserved", []string{`"Starts`}, []string{"tt1000003"}},
-		{"short query fallback", []string{"ÉL"}, []string{"tt1000001", "tt0211915"}},
+		{"short query fallback prefers movie", []string{"ÉL"}, []string{"tt0211915", "tt1000001"}},
 		{"wildcards literal", []string{"%_"}, []string{"tt1000004"}},
 		{"FTS-length punctuation literal", []string{"0%_"}, []string{"tt1000004"}},
 		{"FTS operators literal", []string{"matrix OR chihiro"}, []string{}},

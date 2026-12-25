@@ -275,8 +275,9 @@ func buildFilters(o Options) (string, []any) {
 }
 
 // orderClause maps --sort to a deterministic ORDER BY; ties always break
-// on primary title then tconst. The default orders by relevance rank.
-func orderClause(sort string) string {
+// on primary title then tconst. The default orders by relevance rank and,
+// when no type filter is requested, prefers movies within the same rank.
+func orderClause(sort string, types []string) string {
 	switch sort {
 	case "votes":
 		return " ORDER BY r.num_votes IS NULL,r.num_votes DESC,t.search_primary,t.tconst"
@@ -287,6 +288,9 @@ func orderClause(sort string) string {
 	case "title":
 		return " ORDER BY t.search_primary,t.tconst"
 	default:
+		if len(types) == 0 {
+			return " ORDER BY m.rank,CASE WHEN t.title_type='movie' THEN 0 ELSE 1 END,t.start_year DESC,t.search_primary,t.tconst"
+		}
 		return " ORDER BY m.rank,t.start_year DESC,t.search_primary,t.tconst"
 	}
 }
@@ -305,7 +309,7 @@ func buildQuery(q string, o Options, caps store.Capabilities) (string, []any) {
 	filters, filterArgs := buildFilters(o)
 	query += filters
 	args = append(args, filterArgs...)
-	query += orderClause(o.Sort) + " LIMIT ?"
+	query += orderClause(o.Sort, o.Types) + " LIMIT ?"
 	args = append(args, o.Limit)
 	return query, args
 }
